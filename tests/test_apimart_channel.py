@@ -48,6 +48,20 @@ class APIMartChannelTests(unittest.TestCase):
             if request.url.path == '/v1/midjourney/generations/imagine' and request.method == 'POST':
                 self.last_post_body = json.loads(request.content.decode('utf-8'))
                 return httpx.Response(200, json={'code': 200, 'data': [{'task_id': 'task_mj_001', 'status': 'submitted'}]})
+            if request.url.path == '/v1/midjourney/generations/upscale' and request.method == 'POST':
+                self.last_upscale_body = json.loads(request.content.decode('utf-8'))
+                return httpx.Response(200, json={'code': 200, 'data': [{'task_id': 'task_mj_up_001', 'status': 'submitted'}]})
+            if request.url.path == '/v1/tasks/task_mj_up_001' and request.method == 'GET':
+                return httpx.Response(200, json={
+                    'code': 200,
+                    'data': {
+                        'task_id': 'task_mj_up_001',
+                        'status': 'completed',
+                        'result': {'images': ['https://cdn.apimart.ai/output/mj_up_1.png']},
+                    },
+                })
+            if str(request.url) == 'https://cdn.apimart.ai/output/mj_up_1.png':
+                return httpx.Response(200, content=_png_bytes((200, 100, 50)), headers={'content-type': 'image/png'})
             if request.url.path == '/v1/tasks/task_mj_001' and request.method == 'GET':
                 self.poll_count += 1
                 if self.poll_count == 1:
@@ -191,6 +205,43 @@ class APIMartChannelTests(unittest.TestCase):
             'payload': {'prompt': 'test'},
         })
         self.assertEqual(bad.status_code, 400)
+
+    def test_midjourney_advanced_params_and_upscale(self):
+        self._create_default_account()
+        self.last_upscale_body = None
+        res = self.exec.post('/v1/calls', headers=self.exec_headers, json={
+            'idempotency_key': 'idem-adv-1',
+            'task_id': 'task-adv-1',
+            'capability': 'image',
+            'model_id': 'midjourney-v8.2',
+            'budget_limit': '0.20',
+            'payload': {
+                'prompt': 'cinematic samurai portrait',
+                'aspect_ratio': '9:16',
+                'speed': 'fast',
+                'stylize': 300,
+                'chaos': 15,
+                'seed': 42,
+                'sref': 'https://cdn.example.com/style.png',
+                'cref': 'https://cdn.example.com/char.png',
+                'cw': 80,
+                'upscale': True,
+                'upscale_index': 2,
+            },
+        })
+        self.assertEqual(res.status_code, 200, res.text)
+        call = res.json()
+        self.assertEqual(call['state'], 'completed')
+        self.assertEqual(self.last_post_body['stylize'], 300)
+        self.assertEqual(self.last_post_body['chaos'], 15)
+        self.assertEqual(self.last_post_body['seed'], 42)
+        self.assertEqual(self.last_post_body['sref'], 'https://cdn.example.com/style.png')
+        self.assertEqual(self.last_post_body['cref'], 'https://cdn.example.com/char.png')
+        self.assertIn('--cw 80', self.last_post_body['prompt'])
+        self.assertEqual(self.last_upscale_body, {'task_id': 'task_mj_001', 'index': 2, 'speed': 'fast'})
+        out = self.exec.get(f"/v1/calls/{call['call_id']}/result", headers=self.exec_headers)
+        self.assertEqual(out.status_code, 200, out.text)
+        self.assertEqual(base64.b64decode(out.json()['image']['data']), _png_bytes((200, 100, 50)))
 
 
 if __name__ == '__main__':

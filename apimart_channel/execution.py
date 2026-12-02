@@ -32,6 +32,27 @@ ESTIMATED_COST_USD = {
 }
 _INLINE_AR = re.compile(r'(?:^|\s)--ar\s+\S+', re.IGNORECASE)
 _INLINE_VERSION = re.compile(r'(?:^|\s)(?:--v|--version|--niji)(?:\s+\S+)?', re.IGNORECASE)
+_INLINE_CW = re.compile(r'(?:^|\s)--cw\s+\S+', re.IGNORECASE)
+
+
+def _optional_https_url(value, field_name: str) -> str | None:
+    if value is None or value == '':
+        return None
+    if not isinstance(value, str) or len(value.strip()) > 2048:
+        raise ValueError(f'invalid_{field_name}')
+    text = value.strip()
+    parsed = urlsplit(text)
+    if parsed.scheme != 'https' or not parsed.hostname:
+        raise ValueError(f'invalid_{field_name}')
+    return text
+
+
+def _optional_int(value, low: int, high: int) -> int | None:
+    if value is None or value == '':
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < low or value > high:
+        raise ValueError('unsupported_parameter')
+    return value
 
 
 def _aspect_ratio_from_size(size: str) -> str | None:
@@ -47,7 +68,10 @@ def _aspect_ratio_from_size(size: str) -> str | None:
 
 
 def payload(value):
-    allowed_keys = {'prompt', 'action', 'aspect_ratio', 'size', 'speed', 'quality', 'images'}
+    allowed_keys = {
+        'prompt', 'action', 'aspect_ratio', 'size', 'speed', 'quality', 'images',
+        'stylize', 'chaos', 'seed', 'sref', 'cref', 'cw', 'upscale', 'upscale_index',
+    }
     if not isinstance(value, dict) or set(value) - allowed_keys:
         raise ValueError('invalid_payload')
     prompt = value.get('prompt')
@@ -68,6 +92,22 @@ def payload(value):
     if not isinstance(speed, str) or speed.lower() not in SPEEDS:
         raise ValueError('unsupported_parameter')
     speed = speed.lower()
+    stylize = _optional_int(value.get('stylize'), 0, 1000)
+    chaos = _optional_int(value.get('chaos'), 0, 100)
+    seed = _optional_int(value.get('seed'), 0, 4294967295)
+    sref = _optional_https_url(value.get('sref'), 'sref')
+    cref = _optional_https_url(value.get('cref'), 'cref')
+    cw = _optional_int(value.get('cw'), 0, 100)
+    raw_upscale = value.get('upscale', False)
+    if isinstance(raw_upscale, bool):
+        upscale = raw_upscale
+    elif isinstance(raw_upscale, str) and raw_upscale.strip().lower() in {'2k', '4k', 'true', '1', 'yes'}:
+        upscale = True
+    elif raw_upscale in (None, '', 'false', '0', 'no'):
+        upscale = False
+    else:
+        raise ValueError('unsupported_parameter')
+    upscale_index = _optional_int(value.get('upscale_index'), 1, 4) or 1
     images = value.get('images', [])
     if not isinstance(images, list) or len(images) > 4:
         raise ValueError('invalid_references')
@@ -78,13 +118,19 @@ def payload(value):
         result = image(item, source=True)
         return {key: result[key] for key in ('mime_type', 'data')}
 
-    return {
+    normalized = {
         'prompt': prompt.strip(),
         'action': action,
         'aspect_ratio': aspect_ratio,
         'speed': speed,
         'images': [checked(item) for item in images],
+        'upscale': upscale,
+        'upscale_index': upscale_index,
     }
+    for key, val in (('stylize', stylize), ('chaos', chaos), ('seed', seed), ('sref', sref), ('cref', cref), ('cw', cw)):
+        if val is not None:
+            normalized[key] = val
+    return normalized
 
 
 class UpstreamGenerationFailed(Exception):
@@ -202,6 +248,8 @@ class Execution:
 
     def request(self, value, model):
         prompt = value['prompt']
+        if value.get('cw') is not None and not _INLINE_CW.search(prompt):
+            prompt = f"{prompt} --cw {value['cw']}"
         body: dict = {'prompt': prompt, 'speed': value['speed']}
         if not _INLINE_AR.search(prompt):
             body['size'] = value['aspect_ratio']
@@ -211,12 +259,33 @@ class Execution:
         elif model == 'midjourney-niji-8':
             if not _INLINE_VERSION.search(prompt):
                 body['prompt'] = f'{prompt} --niji 8'
+        for key in ('stylize', 'chaos', 'seed', 'sref', 'cref'):
+            if value.get(key) is not None:
+                body[key] = value[key]
         if value['images']:
             body['image_urls'] = [
                 f"data:{item['mime_type']};base64,{item['data']}"
                 for item in value['images']
             ]
         return '/midjourney/generations/imagine', {'json': body}
+
+    def _try_upscale(self, client, base: str, headers: dict, parent_task_id: str, index: int, speed: str) -> tuple[dict | None, str | None]:
+        try:
+            up_resp = client.post(
+                f'{base}/midjourney/generations/upscale',
+                headers=headers,
+                json={'task_id': parent_task_id, 'index': index, 'speed': speed},
+                timeout=60,
+                follow_redirects=False,
+            )
+            if not up_resp.is_success:
+                return None, None
+            up_task_id = _extract_task_id(up_resp.json())
+            if not up_task_id:
+                return None, None
+            return self._poll_and_fetch(client, base, headers, up_task_id), up_task_id
+        except Exception:
+            return None, None
 
     def _poll_and_fetch(self, client, base: str, headers: dict, task_id: str) -> dict:
         deadline = time.monotonic() + max(self.poll_timeout, 1.0)
@@ -294,7 +363,16 @@ class Execution:
                     else:
                         stage = 'poll'
                         output = self._poll_and_fetch(client, base, headers, task_id)
-                        self.finish(row['id'], output, provider_id=task_id)
+                        final_provider_id = task_id
+                        if value.get('upscale'):
+                            up_output, up_task_id = self._try_upscale(
+                                client, base, headers, task_id,
+                                int(value.get('upscale_index', 1)), value['speed'],
+                            )
+                            if up_output is not None:
+                                output = up_output
+                                final_provider_id = up_task_id or task_id
+                        self.finish(row['id'], output, provider_id=final_provider_id)
                 else:
                     self.calls.diagnosed(row['id'], stage, 'upstream_http_error', status, request_id)
         except ProxyUnavailable:
