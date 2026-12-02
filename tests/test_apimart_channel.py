@@ -45,9 +45,9 @@ class APIMartChannelTests(unittest.TestCase):
                     'used_credits': 0,
                     'unlimited_quota': False,
                 })
-            if request.url.path == '/v1/midjourney/generations' and request.method == 'POST':
+            if request.url.path == '/v1/midjourney/generations/imagine' and request.method == 'POST':
                 self.last_post_body = json.loads(request.content.decode('utf-8'))
-                return httpx.Response(200, json={'code': 200, 'data': {'task_id': 'task_mj_001', 'status': 'submitted'}})
+                return httpx.Response(200, json={'code': 200, 'data': [{'task_id': 'task_mj_001', 'status': 'submitted'}]})
             if request.url.path == '/v1/tasks/task_mj_001' and request.method == 'GET':
                 self.poll_count += 1
                 if self.poll_count == 1:
@@ -142,7 +142,7 @@ class APIMartChannelTests(unittest.TestCase):
         self.assertEqual(call['state'], 'completed')
         self.assertTrue(call['accepted'])
         self.assertEqual(self.last_post_body['version'], '8.2')
-        self.assertEqual(self.last_post_body['aspect_ratio'], '16:9')
+        self.assertEqual(self.last_post_body['size'], '16:9')
 
         out = self.exec.get(f"/v1/calls/{call['call_id']}/result", headers=self.exec_headers)
         self.assertEqual(out.status_code, 200, out.text)

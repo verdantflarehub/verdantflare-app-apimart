@@ -95,10 +95,21 @@ class UpstreamGenerationFailed(Exception):
         self.detail = detail
 
 
+def _unwrap_data(body: dict) -> dict:
+    if not isinstance(body, dict):
+        return {}
+    raw = body.get('data')
+    if isinstance(raw, list) and raw and isinstance(raw[0], dict):
+        return raw[0]
+    if isinstance(raw, dict):
+        return raw
+    return {}
+
+
 def _extract_task_id(body: dict) -> str | None:
     if not isinstance(body, dict):
         return None
-    data = body.get('data') if isinstance(body.get('data'), dict) else {}
+    data = _unwrap_data(body)
     for candidate in (data.get('task_id'), data.get('id'), body.get('task_id'), body.get('id')):
         if isinstance(candidate, str) and candidate.strip() and len(candidate.strip()) <= 256:
             return candidate.strip()
@@ -108,7 +119,7 @@ def _extract_task_id(body: dict) -> str | None:
 def _extract_status(body: dict) -> str:
     if not isinstance(body, dict):
         return ''
-    data = body.get('data') if isinstance(body.get('data'), dict) else {}
+    data = _unwrap_data(body)
     raw = data.get('status') or body.get('status') or ''
     return str(raw).strip().lower()
 
@@ -116,7 +127,7 @@ def _extract_status(body: dict) -> str:
 def _extract_error_detail(body: dict) -> str | None:
     if not isinstance(body, dict):
         return None
-    data = body.get('data') if isinstance(body.get('data'), dict) else {}
+    data = _unwrap_data(body)
     for candidate in (data.get('error'), data.get('fail_reason'), data.get('message'), body.get('error'), body.get('message')):
         if isinstance(candidate, dict):
             msg = str(candidate.get('message') or candidate.get('reason') or candidate.get('code') or '').strip()
@@ -130,7 +141,7 @@ def _extract_error_detail(body: dict) -> str | None:
 def _extract_image_urls(body: dict) -> list[str]:
     if not isinstance(body, dict):
         return []
-    data = body.get('data') if isinstance(body.get('data'), dict) else {}
+    data = _unwrap_data(body)
     result = data.get('result') if isinstance(data.get('result'), dict) else {}
     top_result = body.get('result') if isinstance(body.get('result'), dict) else {}
     candidates = []
@@ -150,6 +161,10 @@ def _extract_image_urls(body: dict) -> list[str]:
                     url = item.get('url') or item.get('image_url')
                     if isinstance(url, str) and url.strip():
                         candidates.append(url.strip())
+                    elif isinstance(url, list):
+                        for u in url:
+                            if isinstance(u, str) and u.strip():
+                                candidates.append(u.strip())
     for single in (result.get('image_url'), data.get('image_url'), body.get('image_url')):
         if isinstance(single, str) and single.strip():
             candidates.append(single.strip())
@@ -189,7 +204,7 @@ class Execution:
         prompt = value['prompt']
         body: dict = {'prompt': prompt, 'speed': value['speed']}
         if not _INLINE_AR.search(prompt):
-            body['aspect_ratio'] = value['aspect_ratio']
+            body['size'] = value['aspect_ratio']
         if model == 'midjourney-v8.2':
             if not _INLINE_VERSION.search(prompt):
                 body['version'] = '8.2'
@@ -201,7 +216,7 @@ class Execution:
                 f"data:{item['mime_type']};base64,{item['data']}"
                 for item in value['images']
             ]
-        return '/midjourney/generations', {'json': body}
+        return '/midjourney/generations/imagine', {'json': body}
 
     def _poll_and_fetch(self, client, base: str, headers: dict, task_id: str) -> dict:
         deadline = time.monotonic() + max(self.poll_timeout, 1.0)
