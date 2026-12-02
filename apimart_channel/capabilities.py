@@ -1,0 +1,55 @@
+"""Static capability catalog published on GET /v1/capabilities."""
+from __future__ import annotations
+
+from . import __version__
+
+ASPECT_RATIOS = ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"]
+SPEEDS = ["fast", "relax", "turbo"]
+
+MODEL_SPECS = {
+    "midjourney-v8.2": {
+        "display_name": "Midjourney v8.2",
+        "card_title": "Midjourney v8.2",
+        "card_group": "midjourney-v8.2",
+    },
+    "midjourney-niji-8": {
+        "display_name": "Midjourney Niji 8",
+        "card_title": "Midjourney Niji 8",
+        "card_group": "midjourney-niji-8",
+    },
+}
+
+
+def capabilities_document(models: set[str]) -> dict:
+    entries = []
+    for model_id in ("midjourney-v8.2", "midjourney-niji-8"):
+        if model_id not in models:
+            continue
+        spec = MODEL_SPECS[model_id]
+        for operation, cap_suffix in (("image.generate", "generate"), ("image.edit", "edit")):
+            entries.append({
+                "capability_id": f"image.{cap_suffix}.{model_id.replace('-', '_').replace('.', '_')}",
+                "type": "image",
+                "model_id": model_id,
+                "display_name": spec["display_name"],
+                "card_title": spec["card_title"],
+                "card_group": spec["card_group"],
+                "operation": operation,
+                "parameter_schema": {
+                    "type": "object",
+                    "properties": {
+                        "prompt": {"type": "string", "minLength": 1, "maxLength": 16000},
+                        "aspect_ratio": {"type": "string", "enum": ASPECT_RATIOS, "default": "1:1"},
+                        "speed": {"type": "string", "enum": SPEEDS, "default": "fast"},
+                    },
+                    "required": ["prompt"],
+                },
+                "execution_state": "enabled",
+            })
+    return {
+        "schema_version": 1,
+        "channel_id": "apimart",
+        "channel_name": "APIMart",
+        "version": __version__,
+        "capabilities": entries,
+    }
