@@ -33,6 +33,9 @@ ESTIMATED_COST_USD = {
 _INLINE_AR = re.compile(r'(?:^|\s)--ar\s+\S+', re.IGNORECASE)
 _INLINE_VERSION = re.compile(r'(?:^|\s)(?:--v|--version|--niji)(?:\s+\S+)?', re.IGNORECASE)
 _INLINE_CW = re.compile(r'(?:^|\s)--cw\s+\S+', re.IGNORECASE)
+_INLINE_DRAFT = re.compile(r'(?:^|\s)--draft(?:\s|$)', re.IGNORECASE)
+_INLINE_STYLE_RAW = re.compile(r'(?:^|\s)--style\s+raw(?:\s|$)', re.IGNORECASE)
+_SREF_TOKEN = re.compile(r'^(?:\d+|random)$', re.IGNORECASE)
 
 
 def _optional_https_url(value, field_name: str) -> str | None:
@@ -44,6 +47,56 @@ def _optional_https_url(value, field_name: str) -> str | None:
     parsed = urlsplit(text)
     if parsed.scheme != 'https' or not parsed.hostname:
         raise ValueError(f'invalid_{field_name}')
+    return text
+
+
+def _optional_sref(value) -> str | list[str] | None:
+    if value is None or value == '':
+        return None
+    if isinstance(value, list):
+        items = [_validate_sref_item(item) for item in value]
+        if not items or len(items) > 16:
+            raise ValueError('invalid_sref')
+        return items
+    if not isinstance(value, str) or len(value.strip()) > 4096:
+        raise ValueError('invalid_sref')
+    tokens = value.strip().split()
+    if not tokens or len(tokens) > 16:
+        raise ValueError('invalid_sref')
+    validated = [_validate_sref_item(tok) for tok in tokens]
+    return ' '.join(validated)
+
+
+def _validate_sref_item(item) -> str:
+    if not isinstance(item, str) or not item.strip() or len(item.strip()) > 2048:
+        raise ValueError('invalid_sref')
+    text = item.strip()
+    if _SREF_TOKEN.match(text):
+        return text
+    parsed = urlsplit(text)
+    if parsed.scheme == 'https' and parsed.hostname:
+        return text
+    raise ValueError('invalid_sref')
+
+
+def _optional_bool(value) -> bool | None:
+    if value is None or value == '':
+        return None
+    if isinstance(value, bool):
+        return value
+    raise ValueError('unsupported_parameter')
+
+
+def _optional_text(value, max_len: int) -> str | None:
+    if value is None or value == '':
+        return None
+    if not isinstance(value, str):
+        raise ValueError('unsupported_parameter')
+    text = value.strip()
+    if not text:
+        return None
+    if len(text) > max_len:
+        raise ValueError('unsupported_parameter')
     return text
 
 
@@ -70,7 +123,9 @@ def _aspect_ratio_from_size(size: str) -> str | None:
 def payload(value):
     allowed_keys = {
         'prompt', 'action', 'aspect_ratio', 'size', 'speed', 'quality', 'images',
-        'stylize', 'chaos', 'seed', 'sref', 'cref', 'cw', 'upscale', 'upscale_index',
+        'stylize', 'chaos', 'weird', 'seed', 'negative_prompt',
+        'sref', 'sw', 'cref', 'cw', 'personalize', 'hd', 'raw',
+        'upscale', 'upscale_index',
     }
     if not isinstance(value, dict) or set(value) - allowed_keys:
         raise ValueError('invalid_payload')
@@ -79,6 +134,8 @@ def payload(value):
         raise ValueError('invalid_prompt')
     action = value.get('action', 'generate')
     if action not in {'generate', 'edit'}:
+        raise ValueError('unsupported_parameter')
+    if action == 'edit' and _INLINE_DRAFT.search(prompt):
         raise ValueError('unsupported_parameter')
     aspect_ratio = value.get('aspect_ratio')
     size = value.get('size')
@@ -94,10 +151,16 @@ def payload(value):
     speed = speed.lower()
     stylize = _optional_int(value.get('stylize'), 0, 1000)
     chaos = _optional_int(value.get('chaos'), 0, 100)
+    weird = _optional_int(value.get('weird'), 0, 3000)
     seed = _optional_int(value.get('seed'), 0, 4294967295)
-    sref = _optional_https_url(value.get('sref'), 'sref')
+    negative_prompt = _optional_text(value.get('negative_prompt'), 2000)
+    sref = _optional_sref(value.get('sref'))
+    sw = _optional_int(value.get('sw'), 0, 1000)
     cref = _optional_https_url(value.get('cref'), 'cref')
     cw = _optional_int(value.get('cw'), 0, 100)
+    personalize = _optional_text(value.get('personalize'), 512)
+    hd = _optional_bool(value.get('hd'))
+    raw = _optional_bool(value.get('raw'))
     raw_upscale = value.get('upscale', False)
     if isinstance(raw_upscale, bool):
         upscale = raw_upscale
@@ -127,7 +190,12 @@ def payload(value):
         'upscale': upscale,
         'upscale_index': upscale_index,
     }
-    for key, val in (('stylize', stylize), ('chaos', chaos), ('seed', seed), ('sref', sref), ('cref', cref), ('cw', cw)):
+    for key, val in (
+        ('stylize', stylize), ('chaos', chaos), ('weird', weird), ('seed', seed),
+        ('negative_prompt', negative_prompt), ('sref', sref), ('sw', sw),
+        ('cref', cref), ('cw', cw), ('personalize', personalize),
+        ('hd', hd), ('raw', raw),
+    ):
         if val is not None:
             normalized[key] = val
     return normalized
@@ -248,6 +316,11 @@ class Execution:
 
     def request(self, value, model):
         prompt = value['prompt']
+        is_edit = value['action'] == 'edit'
+        if model == 'midjourney-v8.2' and _INLINE_STYLE_RAW.search(prompt):
+            raise ValueError('unsupported_parameter')
+        if model == 'midjourney-niji-8' and (value.get('cref') is not None or value.get('cw') is not None):
+            raise ValueError('unsupported_parameter')
         if value.get('cw') is not None and not _INLINE_CW.search(prompt):
             prompt = f"{prompt} --cw {value['cw']}"
         body: dict = {'prompt': prompt, 'speed': value['speed']}
@@ -258,16 +331,23 @@ class Execution:
                 body['version'] = '8.2'
         elif model == 'midjourney-niji-8':
             if not _INLINE_VERSION.search(prompt):
-                body['prompt'] = f'{prompt} --niji 8'
-        for key in ('stylize', 'chaos', 'seed', 'sref', 'cref'):
+                if is_edit:
+                    body['version'] = 'niji 8'
+                else:
+                    body['prompt'] = f'{prompt} --niji 8'
+        for key in ('stylize', 'chaos', 'weird', 'seed', 'negative_prompt', 'sref', 'sw', 'cref', 'personalize'):
             if value.get(key) is not None:
                 body[key] = value[key]
+        for flag in ('hd', 'raw'):
+            if value.get(flag) is True:
+                body[flag] = True
         if value['images']:
             body['image_urls'] = [
                 f"data:{item['mime_type']};base64,{item['data']}"
                 for item in value['images']
             ]
-        return '/midjourney/generations/imagine', {'json': body}
+        endpoint = '/midjourney/generations/edits' if is_edit else '/midjourney/generations/imagine'
+        return endpoint, {'json': body}
 
     def _try_upscale(self, client, base: str, headers: dict, parent_task_id: str, index: int, speed: str) -> tuple[dict | None, str | None]:
         try:

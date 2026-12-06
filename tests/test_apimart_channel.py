@@ -30,6 +30,7 @@ class APIMartChannelTests(unittest.TestCase):
         self.org = 'org-test'
         self.user = 'user-test'
         self.poll_count = 0
+        self.last_post_path = None
         self.last_post_body = None
         self.png = _png_bytes()
 
@@ -45,7 +46,8 @@ class APIMartChannelTests(unittest.TestCase):
                     'used_credits': 0,
                     'unlimited_quota': False,
                 })
-            if request.url.path == '/v1/midjourney/generations/imagine' and request.method == 'POST':
+            if request.url.path in ('/v1/midjourney/generations/imagine', '/v1/midjourney/generations/edits') and request.method == 'POST':
+                self.last_post_path = request.url.path
                 self.last_post_body = json.loads(request.content.decode('utf-8'))
                 return httpx.Response(200, json={'code': 200, 'data': [{'task_id': 'task_mj_001', 'status': 'submitted'}]})
             if request.url.path == '/v1/midjourney/generations/upscale' and request.method == 'POST':
@@ -155,6 +157,7 @@ class APIMartChannelTests(unittest.TestCase):
         call = res.json()
         self.assertEqual(call['state'], 'completed')
         self.assertTrue(call['accepted'])
+        self.assertEqual(self.last_post_path, '/v1/midjourney/generations/imagine')
         self.assertEqual(self.last_post_body['version'], '8.2')
         self.assertEqual(self.last_post_body['size'], '16:9')
 
@@ -179,8 +182,8 @@ class APIMartChannelTests(unittest.TestCase):
         })
         self.assertEqual(res2.status_code, 200, res2.text)
         self.assertEqual(res2.json()['state'], 'completed')
-        self.assertIn('--niji 8', self.last_post_body['prompt'])
-        self.assertNotIn('version', self.last_post_body)
+        self.assertEqual(self.last_post_path, '/v1/midjourney/generations/edits')
+        self.assertEqual(self.last_post_body['version'], 'niji 8')
         self.assertEqual(len(self.last_post_body['image_urls']), 1)
 
     def test_budget_and_unsupported_model_rejections(self):
@@ -242,6 +245,94 @@ class APIMartChannelTests(unittest.TestCase):
         out = self.exec.get(f"/v1/calls/{call['call_id']}/result", headers=self.exec_headers)
         self.assertEqual(out.status_code, 200, out.text)
         self.assertEqual(base64.b64decode(out.json()['image']['data']), _png_bytes((200, 100, 50)))
+
+    def test_midjourney_v8_2_edit_mode_and_guardrails(self):
+        self._create_default_account()
+        b64_ref_1 = base64.b64encode(self.png).decode('ascii')
+        b64_ref_2 = base64.b64encode(_png_bytes((90, 80, 70))).decode('ascii')
+        self.poll_count = 0
+        res = self.exec.post('/v1/calls', headers=self.exec_headers, json={
+            'idempotency_key': 'idem-edit-v82-1',
+            'task_id': 'task-edit-v82-1',
+            'capability': 'image',
+            'model_id': 'midjourney-v8.2',
+            'budget_limit': '0.20',
+            'payload': {
+                'action': 'edit',
+                'prompt': 'Keep character from first image in second image seaside background',
+                'aspect_ratio': '16:9',
+                'speed': 'fast',
+                'images': [
+                    {'mime_type': 'image/png', 'data': b64_ref_1},
+                    {'mime_type': 'image/png', 'data': b64_ref_2},
+                ],
+                'hd': True,
+                'raw': True,
+                'negative_prompt': 'blurry, extra fingers',
+                'sref': '1234567890',
+                'sw': 200,
+                'weird': 150,
+                'personalize': 'mood_xyz',
+            },
+        })
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(res.json()['state'], 'completed')
+        self.assertEqual(self.last_post_path, '/v1/midjourney/generations/edits')
+        self.assertEqual(self.last_post_body['version'], '8.2')
+        self.assertEqual(len(self.last_post_body['image_urls']), 2)
+        self.assertTrue(self.last_post_body['hd'])
+        self.assertTrue(self.last_post_body['raw'])
+        self.assertEqual(self.last_post_body['negative_prompt'], 'blurry, extra fingers')
+        self.assertEqual(self.last_post_body['sref'], '1234567890')
+        self.assertEqual(self.last_post_body['sw'], 200)
+        self.assertEqual(self.last_post_body['weird'], 150)
+        self.assertEqual(self.last_post_body['personalize'], 'mood_xyz')
+
+        # Guardrail 1: edit mode rejects --draft
+        bad_draft = self.exec.post('/v1/calls', headers=self.exec_headers, json={
+            'idempotency_key': 'idem-edit-draft',
+            'task_id': 'task-edit-draft',
+            'capability': 'image',
+            'model_id': 'midjourney-v8.2',
+            'budget_limit': '0.20',
+            'payload': {
+                'action': 'edit',
+                'prompt': 'change lighting --draft',
+                'images': [{'mime_type': 'image/png', 'data': b64_ref_1}],
+            },
+        })
+        self.assertEqual(bad_draft.status_code, 400)
+
+        # Guardrail 2: v8.2 rejects --style raw
+        bad_style_raw = self.exec.post('/v1/calls', headers=self.exec_headers, json={
+            'idempotency_key': 'idem-v82-style-raw',
+            'task_id': 'task-v82-style-raw',
+            'capability': 'image',
+            'model_id': 'midjourney-v8.2',
+            'budget_limit': '0.20',
+            'payload': {
+                'action': 'edit',
+                'prompt': 'cinematic portrait --style raw',
+                'images': [{'mime_type': 'image/png', 'data': b64_ref_1}],
+            },
+        })
+        self.assertEqual(bad_style_raw.status_code, 400)
+
+        # Guardrail 3: niji-8 rejects cref / cw
+        bad_niji_cref = self.exec.post('/v1/calls', headers=self.exec_headers, json={
+            'idempotency_key': 'idem-niji-cref',
+            'task_id': 'task-niji-cref',
+            'capability': 'image',
+            'model_id': 'midjourney-niji-8',
+            'budget_limit': '0.20',
+            'payload': {
+                'action': 'edit',
+                'prompt': 'anime hero',
+                'images': [{'mime_type': 'image/png', 'data': b64_ref_1}],
+                'cref': 'https://cdn.example.com/char.png',
+            },
+        })
+        self.assertEqual(bad_niji_cref.status_code, 400)
 
 
 if __name__ == '__main__':
