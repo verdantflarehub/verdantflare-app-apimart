@@ -364,6 +364,18 @@ class APIMartChannelTests(unittest.TestCase):
         self.assertTrue(self.last_post_body['hd'])
         self.assertIn('--thinking', self.last_post_body['prompt'])
 
+        # Omitted model_id defaults to midjourney-v8.2 on APIMart
+        self.poll_count = 0
+        res_default = self.exec.post('/v1/calls', headers=self.exec_headers, json={
+            'idempotency_key': 'idem-default-v82',
+            'task_id': 'task-default-v82',
+            'capability': 'image',
+            'budget_limit': '0.20',
+            'payload': {'prompt': 'sunset temple courtyard', 'aspect_ratio': '16:9', 'speed': 'fast'},
+        })
+        self.assertEqual(res_default.status_code, 200, res_default.text)
+        self.assertEqual(self.last_post_body['version'], '8.2')
+
         # V9 without duplicating inline --thinking on imagine
         self.poll_count = 0
         res_v9_dedup = self.exec.post('/v1/calls', headers=self.exec_headers, json={

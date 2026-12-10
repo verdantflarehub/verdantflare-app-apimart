@@ -20,7 +20,7 @@ from .profile import origin
 from .proxy import ProxyUnavailable
 from .store import Conflict, now
 
-MODEL = 'midjourney-v9'
+MODEL = 'midjourney-v8.2'
 DEFAULT_MODELS = 'midjourney-v9,midjourney-v8.2,midjourney-niji-8'
 MODELS = {'midjourney-v9', 'midjourney-v8.2', 'midjourney-niji-8'}
 ASPECT_RATIOS = {'1:1', '16:9', '9:16', '4:3', '3:4', '3:2', '2:3'}
