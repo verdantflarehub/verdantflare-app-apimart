@@ -132,7 +132,8 @@ class APIMartChannelTests(unittest.TestCase):
         models = {item['model_id'] for item in body['capabilities']}
         self.assertEqual(models, {'midjourney-v9', 'midjourney-v8.2', 'midjourney-niji-8'})
         v9_caps = [item for item in body['capabilities'] if item['model_id'] == 'midjourney-v9']
-        self.assertEqual(len(v9_caps), 2)
+        self.assertEqual(len(v9_caps), 1)
+        self.assertEqual(v9_caps[0]['operation'], 'image.generate')
         self.assertIn('thinking', v9_caps[0]['parameter_schema']['properties'])
 
     def test_account_refresh_observes_balance(self):
@@ -363,32 +364,58 @@ class APIMartChannelTests(unittest.TestCase):
         self.assertTrue(self.last_post_body['hd'])
         self.assertIn('--thinking', self.last_post_body['prompt'])
 
-        # V9 4-image edit without duplicating inline --thinking
-        b64_ref_1 = base64.b64encode(self.png).decode('ascii')
-        b64_ref_2 = base64.b64encode(_png_bytes((40, 60, 80))).decode('ascii')
+        # V9 without duplicating inline --thinking on imagine
         self.poll_count = 0
-        res_v9_edit = self.exec.post('/v1/calls', headers=self.exec_headers, json={
-            'idempotency_key': 'idem-v9-edit-1',
-            'task_id': 'task-v9-edit-1',
+        res_v9_dedup = self.exec.post('/v1/calls', headers=self.exec_headers, json={
+            'idempotency_key': 'idem-v9-t2i-dedup',
+            'task_id': 'task-v9-t2i-dedup',
+            'capability': 'image',
+            'model_id': 'midjourney-v9',
+            'budget_limit': '0.20',
+            'payload': {
+                'prompt': 'architectural blueprint of clock tower --thinking',
+                'aspect_ratio': '16:9',
+                'thinking': True,
+                'raw': True,
+            },
+        })
+        self.assertEqual(res_v9_dedup.status_code, 200, res_v9_dedup.text)
+        self.assertEqual(self.last_post_path, '/v1/midjourney/generations/imagine')
+        self.assertEqual(self.last_post_body['version'], '9')
+        self.assertEqual(self.last_post_body['prompt'].count('--thinking'), 1)
+
+        # V9 rejects explicit action='edit' (no native V9 Edit Model at launch); omitted model on edit defaults to v8.2
+        b64_ref_1 = base64.b64encode(self.png).decode('ascii')
+        bad_v9_edit = self.exec.post('/v1/calls', headers=self.exec_headers, json={
+            'idempotency_key': 'idem-v9-edit-reject',
+            'task_id': 'task-v9-edit-reject',
             'capability': 'image',
             'model_id': 'midjourney-v9',
             'budget_limit': '0.20',
             'payload': {
                 'action': 'edit',
-                'prompt': 'place subject from image 1 into rain alley of image 2 --thinking',
-                'aspect_ratio': '16:9',
-                'images': [
-                    {'mime_type': 'image/png', 'data': b64_ref_1},
-                    {'mime_type': 'image/png', 'data': b64_ref_2},
-                ],
-                'thinking': True,
-                'raw': True,
+                'prompt': 'edit jacket color',
+                'images': [{'mime_type': 'image/png', 'data': b64_ref_1}],
             },
         })
-        self.assertEqual(res_v9_edit.status_code, 200, res_v9_edit.text)
+        self.assertEqual(bad_v9_edit.status_code, 400)
+
+        self.poll_count = 0
+        default_edit = self.exec.post('/v1/calls', headers=self.exec_headers, json={
+            'idempotency_key': 'idem-default-edit-v82',
+            'task_id': 'task-default-edit-v82',
+            'capability': 'image',
+            'model_id': '',
+            'budget_limit': '0.20',
+            'payload': {
+                'action': 'edit',
+                'prompt': 'change lighting to golden hour',
+                'images': [{'mime_type': 'image/png', 'data': b64_ref_1}],
+            },
+        })
+        self.assertEqual(default_edit.status_code, 200, default_edit.text)
         self.assertEqual(self.last_post_path, '/v1/midjourney/generations/edits')
-        self.assertEqual(self.last_post_body['version'], '9')
-        self.assertEqual(self.last_post_body['prompt'].count('--thinking'), 1)
+        self.assertEqual(self.last_post_body['version'], '8.2')
 
         # V9 rejects legacy --style raw
         bad_v9_style_raw = self.exec.post('/v1/calls', headers=self.exec_headers, json={

@@ -31,7 +31,8 @@ def capabilities_document(models: set[str]) -> dict:
         if model_id not in models:
             continue
         spec = MODEL_SPECS[model_id]
-        for operation, cap_suffix in (("image.generate", "generate"), ("image.edit", "edit")):
+        ops = (("image.generate", "generate"),) if model_id == "midjourney-v9" else (("image.generate", "generate"), ("image.edit", "edit"))
+        for operation, cap_suffix in ops:
             props = {
                 "prompt": {"type": "string", "minLength": 1, "maxLength": 16000},
                 "aspect_ratio": {"type": "string", "enum": ASPECT_RATIOS, "default": "1:1"},

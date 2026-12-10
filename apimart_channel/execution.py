@@ -319,6 +319,8 @@ class Execution:
     def request(self, value, model):
         prompt = value['prompt']
         is_edit = value['action'] == 'edit'
+        if is_edit and model == 'midjourney-v9':
+            raise ValueError('capability_not_supported')
         if model in ('midjourney-v9', 'midjourney-v8.2') and _INLINE_STYLE_RAW.search(prompt):
             raise ValueError('unsupported_parameter')
         if model != 'midjourney-v9' and (value.get('thinking') is True or _INLINE_THINKING.search(prompt)):
@@ -407,8 +409,9 @@ class Execution:
             self.sleep_fn(self.poll_interval)
 
     def submit(self, organization, caller, operation, task, model, value, account, ceiling):
-        model = model or MODEL
-        if model not in self.models:
+        is_edit_payload = isinstance(value, dict) and value.get('action') == 'edit'
+        model = model or ('midjourney-v8.2' if is_edit_payload else MODEL)
+        if model not in self.models or (is_edit_payload and model == 'midjourney-v9'):
             raise ValueError('capability_not_supported')
         value = payload(value)
         estimated = ESTIMATED_COST_USD.get(value['speed'], ESTIMATED_COST_USD['fast'])
