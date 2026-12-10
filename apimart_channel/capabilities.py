@@ -7,6 +7,11 @@ ASPECT_RATIOS = ["1:1", "16:9", "9:16", "4:3", "3:4", "3:2", "2:3"]
 SPEEDS = ["fast", "relax", "turbo"]
 
 MODEL_SPECS = {
+    "midjourney-v9": {
+        "display_name": "Midjourney v9",
+        "card_title": "Midjourney v9",
+        "card_group": "midjourney-v9",
+    },
     "midjourney-v8.2": {
         "display_name": "Midjourney v8.2",
         "card_title": "Midjourney v8.2",
@@ -22,11 +27,32 @@ MODEL_SPECS = {
 
 def capabilities_document(models: set[str]) -> dict:
     entries = []
-    for model_id in ("midjourney-v8.2", "midjourney-niji-8"):
+    for model_id in ("midjourney-v9", "midjourney-v8.2", "midjourney-niji-8"):
         if model_id not in models:
             continue
         spec = MODEL_SPECS[model_id]
         for operation, cap_suffix in (("image.generate", "generate"), ("image.edit", "edit")):
+            props = {
+                "prompt": {"type": "string", "minLength": 1, "maxLength": 16000},
+                "aspect_ratio": {"type": "string", "enum": ASPECT_RATIOS, "default": "1:1"},
+                "speed": {"type": "string", "enum": SPEEDS, "default": "fast"},
+                "stylize": {"type": "integer", "minimum": 0, "maximum": 1000},
+                "chaos": {"type": "integer", "minimum": 0, "maximum": 100},
+                "weird": {"type": "integer", "minimum": 0, "maximum": 3000},
+                "seed": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+                "negative_prompt": {"type": "string", "maxLength": 2000},
+                "sref": {"type": "string"},
+                "sw": {"type": "integer", "minimum": 0, "maximum": 1000},
+                "cref": {"type": "string", "format": "uri"},
+                "cw": {"type": "integer", "minimum": 0, "maximum": 100},
+                "personalize": {"type": "string", "maxLength": 512},
+                "hd": {"type": "boolean", "default": False},
+                "raw": {"type": "boolean", "default": False},
+                "upscale": {"type": "boolean", "default": False},
+                "upscale_index": {"type": "integer", "minimum": 1, "maximum": 4, "default": 1},
+            }
+            if model_id == "midjourney-v9":
+                props["thinking"] = {"type": "boolean", "default": False}
             entries.append({
                 "capability_id": f"image.{cap_suffix}.{model_id.replace('-', '_').replace('.', '_')}",
                 "type": "image",
@@ -37,25 +63,7 @@ def capabilities_document(models: set[str]) -> dict:
                 "operation": operation,
                 "parameter_schema": {
                     "type": "object",
-                    "properties": {
-                        "prompt": {"type": "string", "minLength": 1, "maxLength": 16000},
-                        "aspect_ratio": {"type": "string", "enum": ASPECT_RATIOS, "default": "1:1"},
-                        "speed": {"type": "string", "enum": SPEEDS, "default": "fast"},
-                        "stylize": {"type": "integer", "minimum": 0, "maximum": 1000},
-                        "chaos": {"type": "integer", "minimum": 0, "maximum": 100},
-                        "weird": {"type": "integer", "minimum": 0, "maximum": 3000},
-                        "seed": {"type": "integer", "minimum": 0, "maximum": 4294967295},
-                        "negative_prompt": {"type": "string", "maxLength": 2000},
-                        "sref": {"type": "string"},
-                        "sw": {"type": "integer", "minimum": 0, "maximum": 1000},
-                        "cref": {"type": "string", "format": "uri"},
-                        "cw": {"type": "integer", "minimum": 0, "maximum": 100},
-                        "personalize": {"type": "string", "maxLength": 512},
-                        "hd": {"type": "boolean", "default": False},
-                        "raw": {"type": "boolean", "default": False},
-                        "upscale": {"type": "boolean", "default": False},
-                        "upscale_index": {"type": "integer", "minimum": 1, "maximum": 4, "default": 1},
-                    },
+                    "properties": props,
                     "required": ["prompt"],
                 },
                 "execution_state": "enabled",

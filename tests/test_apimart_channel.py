@@ -130,7 +130,10 @@ class APIMartChannelTests(unittest.TestCase):
         self.assertEqual(body['channel_id'], 'apimart')
         self.assertEqual(body['channel_name'], 'APIMart')
         models = {item['model_id'] for item in body['capabilities']}
-        self.assertEqual(models, {'midjourney-v8.2', 'midjourney-niji-8'})
+        self.assertEqual(models, {'midjourney-v9', 'midjourney-v8.2', 'midjourney-niji-8'})
+        v9_caps = [item for item in body['capabilities'] if item['model_id'] == 'midjourney-v9']
+        self.assertEqual(len(v9_caps), 2)
+        self.assertIn('thinking', v9_caps[0]['parameter_schema']['properties'])
 
     def test_account_refresh_observes_balance(self):
         acc_id = self._create_default_account(verify=False)
@@ -333,6 +336,82 @@ class APIMartChannelTests(unittest.TestCase):
             },
         })
         self.assertEqual(bad_niji_cref.status_code, 400)
+
+    def test_midjourney_v9_thinking_edit_and_guardrails(self):
+        self._create_default_account()
+        self.poll_count = 0
+        res_v9 = self.exec.post('/v1/calls', headers=self.exec_headers, json={
+            'idempotency_key': 'idem-v9-t2i-1',
+            'task_id': 'task-v9-t2i-1',
+            'capability': 'image',
+            'model_id': 'midjourney-v9',
+            'budget_limit': '0.20',
+            'payload': {
+                'prompt': 'complex diagram of steampunk clockwork with brass labels',
+                'aspect_ratio': '16:9',
+                'speed': 'fast',
+                'raw': True,
+                'hd': True,
+                'thinking': True,
+            },
+        })
+        self.assertEqual(res_v9.status_code, 200, res_v9.text)
+        self.assertEqual(res_v9.json()['state'], 'completed')
+        self.assertEqual(self.last_post_path, '/v1/midjourney/generations/imagine')
+        self.assertEqual(self.last_post_body['version'], '9')
+        self.assertTrue(self.last_post_body['raw'])
+        self.assertTrue(self.last_post_body['hd'])
+        self.assertIn('--thinking', self.last_post_body['prompt'])
+
+        # V9 4-image edit without duplicating inline --thinking
+        b64_ref_1 = base64.b64encode(self.png).decode('ascii')
+        b64_ref_2 = base64.b64encode(_png_bytes((40, 60, 80))).decode('ascii')
+        self.poll_count = 0
+        res_v9_edit = self.exec.post('/v1/calls', headers=self.exec_headers, json={
+            'idempotency_key': 'idem-v9-edit-1',
+            'task_id': 'task-v9-edit-1',
+            'capability': 'image',
+            'model_id': 'midjourney-v9',
+            'budget_limit': '0.20',
+            'payload': {
+                'action': 'edit',
+                'prompt': 'place subject from image 1 into rain alley of image 2 --thinking',
+                'aspect_ratio': '16:9',
+                'images': [
+                    {'mime_type': 'image/png', 'data': b64_ref_1},
+                    {'mime_type': 'image/png', 'data': b64_ref_2},
+                ],
+                'thinking': True,
+                'raw': True,
+            },
+        })
+        self.assertEqual(res_v9_edit.status_code, 200, res_v9_edit.text)
+        self.assertEqual(self.last_post_path, '/v1/midjourney/generations/edits')
+        self.assertEqual(self.last_post_body['version'], '9')
+        self.assertEqual(self.last_post_body['prompt'].count('--thinking'), 1)
+
+        # V9 rejects legacy --style raw
+        bad_v9_style_raw = self.exec.post('/v1/calls', headers=self.exec_headers, json={
+            'idempotency_key': 'idem-v9-style-raw',
+            'task_id': 'task-v9-style-raw',
+            'capability': 'image',
+            'model_id': 'midjourney-v9',
+            'budget_limit': '0.20',
+            'payload': {'prompt': 'portrait --style raw'},
+        })
+        self.assertEqual(bad_v9_style_raw.status_code, 400)
+
+        # V8.2 and Niji 8 reject thinking parameter and inline --thinking
+        for idx, legacy_model in enumerate(('midjourney-v8.2', 'midjourney-niji-8')):
+            bad_think = self.exec.post('/v1/calls', headers=self.exec_headers, json={
+                'idempotency_key': f'idem-no-think-{idx}',
+                'task_id': f'task-no-think-{idx}',
+                'capability': 'image',
+                'model_id': legacy_model,
+                'budget_limit': '0.20',
+                'payload': {'prompt': 'test scene', 'thinking': True},
+            })
+            self.assertEqual(bad_think.status_code, 400)
 
 
 if __name__ == '__main__':

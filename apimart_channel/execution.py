@@ -1,4 +1,4 @@
-"""Account-bound APIMart Midjourney v8.2 / Niji 8 async execution."""
+"""Account-bound APIMart Midjourney v9 / v8.2 / Niji 8 async execution."""
 from __future__ import annotations
 
 import base64
@@ -20,9 +20,9 @@ from .profile import origin
 from .proxy import ProxyUnavailable
 from .store import Conflict, now
 
-MODEL = 'midjourney-v8.2'
-DEFAULT_MODELS = 'midjourney-v8.2,midjourney-niji-8'
-MODELS = {'midjourney-v8.2', 'midjourney-niji-8'}
+MODEL = 'midjourney-v9'
+DEFAULT_MODELS = 'midjourney-v9,midjourney-v8.2,midjourney-niji-8'
+MODELS = {'midjourney-v9', 'midjourney-v8.2', 'midjourney-niji-8'}
 ASPECT_RATIOS = {'1:1', '16:9', '9:16', '4:3', '3:4', '3:2', '2:3'}
 SPEEDS = {'fast', 'relax', 'turbo'}
 ESTIMATED_COST_USD = {
@@ -35,6 +35,7 @@ _INLINE_VERSION = re.compile(r'(?:^|\s)(?:--v|--version|--niji)(?:\s+\S+)?', re.
 _INLINE_CW = re.compile(r'(?:^|\s)--cw\s+\S+', re.IGNORECASE)
 _INLINE_DRAFT = re.compile(r'(?:^|\s)--draft(?:\s|$)', re.IGNORECASE)
 _INLINE_STYLE_RAW = re.compile(r'(?:^|\s)--style\s+raw(?:\s|$)', re.IGNORECASE)
+_INLINE_THINKING = re.compile(r'(?:^|\s)--thinking(?:\s|$)', re.IGNORECASE)
 _SREF_TOKEN = re.compile(r'^(?:\d+|random)$', re.IGNORECASE)
 
 
@@ -124,7 +125,7 @@ def payload(value):
     allowed_keys = {
         'prompt', 'action', 'aspect_ratio', 'size', 'speed', 'quality', 'images',
         'stylize', 'chaos', 'weird', 'seed', 'negative_prompt',
-        'sref', 'sw', 'cref', 'cw', 'personalize', 'hd', 'raw',
+        'sref', 'sw', 'cref', 'cw', 'personalize', 'hd', 'raw', 'thinking',
         'upscale', 'upscale_index',
     }
     if not isinstance(value, dict) or set(value) - allowed_keys:
@@ -161,6 +162,7 @@ def payload(value):
     personalize = _optional_text(value.get('personalize'), 512)
     hd = _optional_bool(value.get('hd'))
     raw = _optional_bool(value.get('raw'))
+    thinking = _optional_bool(value.get('thinking'))
     raw_upscale = value.get('upscale', False)
     if isinstance(raw_upscale, bool):
         upscale = raw_upscale
@@ -194,7 +196,7 @@ def payload(value):
         ('stylize', stylize), ('chaos', chaos), ('weird', weird), ('seed', seed),
         ('negative_prompt', negative_prompt), ('sref', sref), ('sw', sw),
         ('cref', cref), ('cw', cw), ('personalize', personalize),
-        ('hd', hd), ('raw', raw),
+        ('hd', hd), ('raw', raw), ('thinking', thinking),
     ):
         if val is not None:
             normalized[key] = val
@@ -317,16 +319,23 @@ class Execution:
     def request(self, value, model):
         prompt = value['prompt']
         is_edit = value['action'] == 'edit'
-        if model == 'midjourney-v8.2' and _INLINE_STYLE_RAW.search(prompt):
+        if model in ('midjourney-v9', 'midjourney-v8.2') and _INLINE_STYLE_RAW.search(prompt):
+            raise ValueError('unsupported_parameter')
+        if model != 'midjourney-v9' and (value.get('thinking') is True or _INLINE_THINKING.search(prompt)):
             raise ValueError('unsupported_parameter')
         if model == 'midjourney-niji-8' and (value.get('cref') is not None or value.get('cw') is not None):
             raise ValueError('unsupported_parameter')
         if value.get('cw') is not None and not _INLINE_CW.search(prompt):
             prompt = f"{prompt} --cw {value['cw']}"
+        if value.get('thinking') is True and not _INLINE_THINKING.search(prompt):
+            prompt = f'{prompt} --thinking'
         body: dict = {'prompt': prompt, 'speed': value['speed']}
         if not _INLINE_AR.search(prompt):
             body['size'] = value['aspect_ratio']
-        if model == 'midjourney-v8.2':
+        if model == 'midjourney-v9':
+            if not _INLINE_VERSION.search(prompt):
+                body['version'] = '9'
+        elif model == 'midjourney-v8.2':
             if not _INLINE_VERSION.search(prompt):
                 body['version'] = '8.2'
         elif model == 'midjourney-niji-8':
