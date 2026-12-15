@@ -382,9 +382,11 @@ function pumpThumbQueue() {
         }
         patchDomThumbnail(keys, res.data_url);
         if (activePage === 'studio' && activeWorkId && keys.includes(activeWorkId)) {
+          const curW = worksItems.find(x => x.call_id === activeWorkId);
+          const isSingle = Number(curW?.output_count || 1) <= 1 || stageView === 'single';
           const imgEl = $('#singleStageImg');
           const phEl = $('#stagePlaceholder');
-          if (imgEl && imgEl.hidden && !mediaCache.has(activeWorkId)) {
+          if (isSingle && imgEl && imgEl.hidden && !mediaCache.has(stageMediaKey(activeWorkId, selectedCellIdx, false))) {
             if (phEl) phEl.hidden = true;
             imgEl.src = res.data_url;
             imgEl.hidden = false;

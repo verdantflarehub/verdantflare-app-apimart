@@ -444,7 +444,11 @@ class ImageMCPClient:
                 'params': params_obj,
                 'source': item_source,
                 'thumb_data_url': None,
-                'output_count': max(1, min(4, len(outputs))) if mapped_state == 'completed' else 0,
+                'output_count': (
+                    max(1, min(4, int(t.get('received_count') or len(outputs) or 1)))
+                    if mapped_state == 'completed'
+                    else 0
+                ),
                 'input_thumbs': [],
                 'estimated_cost': estimated_cost,
                 'settlement_amount': settlement_amt,
