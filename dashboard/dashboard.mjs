@@ -154,12 +154,44 @@ function resize() {
   bridge.resize(h);
 }
 
+const MANAGE_ACTION_ERROR_CODES = new Set([
+  'account_required',
+  'account_disabled',
+  'authorization_not_verified',
+  'proxy_unavailable',
+  'quota_exhausted',
+  'budget_exceeded',
+  'daily_limit_reached',
+]);
+
 function notice(text) {
   if (disposed) return;
   const el = $('#message');
   if (!el) return;
   el.textContent = text;
   el.hidden = !text;
+  resize();
+}
+
+function showSubmitFeedback(message, code = '', isError = true) {
+  const el = $('#submitFeedback');
+  if (!el) return;
+  if (!message) {
+    el.hidden = true;
+    el.innerHTML = '';
+    el.classList.remove('is-error');
+    resize();
+    return;
+  }
+  el.hidden = false;
+  el.classList.toggle('is-error', Boolean(isError));
+  const actionHtml = MANAGE_ACTION_ERROR_CODES.has(code)
+    ? `<button type="button" class="submit-feedback-action" data-page="manage">前往渠道管理处理 →</button>`
+    : '';
+  el.innerHTML = `<div class="submit-feedback-head">
+    <span>${esc(message)}</span>
+    <button type="button" class="submit-feedback-close" data-close-feedback="1" aria-label="关闭提示">×</button>
+  </div>${actionHtml}`;
   resize();
 }
 
@@ -496,17 +528,17 @@ function syncStudioUI() {
       ? '一步直出调色、光影、风格与真实电影质感，支持 1–4 张参考图同构图编辑'
       : '按次积分高并发直连，支持 16000 字长提示词、--sref 风格参考与无队列极速成片';
   }
+  if ($('#refBox')) $('#refBox').hidden = !isEdit;
+  if (!isEdit && $('#historyDrawer')) $('#historyDrawer').hidden = true;
   if ($('#refTitle')) {
-    $('#refTitle').textContent = isEdit
-      ? `编辑参考图 (${studioRefs.length}/4 · 首张为 @底图)`
-      : `参考垫图 (${studioRefs.length}/4 · 可选)`;
+    $('#refTitle').textContent = `编辑参考图 (${studioRefs.length}/4 · 首张为 @底图)`;
   }
   if ($('#promptTitle')) $('#promptTitle').textContent = isEdit ? '编辑指令' : '提示词';
   const promptEl = $('#promptInput');
   if (promptEl) {
     promptEl.placeholder = isEdit
       ? '描述基于 @底图 的电影光影、色彩风格或局部细节修改指令（支持粘贴剪贴板图片）…'
-      : '描述画面主体、构图、镜头焦段、光影氛围与材质细节（支持粘贴剪贴板参考图）…';
+      : '描述画面主体、构图、镜头焦段、光影氛围与材质细节…';
   }
   if ($('#ratioLabel')) $('#ratioLabel').textContent = selectedRatio;
   if ($('#speedLabel')) $('#speedLabel').textContent = SPEED_LABELS[selectedSpeed] || 'Fast';
@@ -514,7 +546,9 @@ function syncStudioUI() {
   $$('#popSpeed .ratio-mini').forEach(b => b.classList.toggle('active', b.dataset.speed === selectedSpeed));
 
   const submitBtn = $('#submitBtn');
-  if (submitBtn) submitBtn.disabled = submittingStudio || uploadingRef;
+  const busySubmit = submittingStudio || uploadingRef;
+  if (submitBtn) submitBtn.disabled = busySubmit;
+  if ($('#submitSpinner')) $('#submitSpinner').hidden = !busySubmit;
   if ($('#submitLabel')) {
     $('#submitLabel').textContent = submittingStudio
       ? '正在提交任务…'
@@ -523,27 +557,32 @@ function syncStudioUI() {
         : (isEdit ? '生成编辑图像' : '生成图像');
   }
   if ($('#ctaPrice')) $('#ctaPrice').textContent = SPEED_COSTS[selectedSpeed] || '$0.056';
-  if ($('#clearRefsBtn')) $('#clearRefsBtn').hidden = studioRefs.length === 0;
+  if ($('#clearRefsBtn')) $('#clearRefsBtn').hidden = !isEdit || studioRefs.length === 0;
 
-  const tiles = [];
-  if (studioRefs.length < 4) {
-    tiles.push(`<button type="button" class="ref-tile add-tile" id="tileAddBtn" title="本地上传参考图">${uploadingRef ? '…' : '＋'}</button>`);
-  }
-  studioRefs.forEach((ref, i) => {
-    const tag = (isEdit && i === 0) ? '@底图' : `@图片${i + 1}`;
-    tiles.push(`<div class="ref-tile">
-      <img src="${esc(ref.thumb)}" alt="${tag}">
-      <span class="ref-tag-badge">${tag}</span>
-      <button type="button" class="ref-del" data-del-ref="${i}" aria-label="移除 ${tag}">×</button>
-    </div>`);
-  });
-  if ($('#refTiles')) $('#refTiles').innerHTML = tiles.join('');
+  if (isEdit) {
+    const tiles = [];
+    if (studioRefs.length < 4) {
+      tiles.push(`<button type="button" class="ref-tile add-tile" id="tileAddBtn" title="本地上传参考图">${uploadingRef ? '…' : '＋'}</button>`);
+    }
+    studioRefs.forEach((ref, i) => {
+      const tag = i === 0 ? '@底图' : `@图片${i + 1}`;
+      tiles.push(`<div class="ref-tile">
+        <img src="${esc(ref.thumb)}" alt="${tag}">
+        <span class="ref-tag-badge">${tag}</span>
+        <button type="button" class="ref-del" data-del-ref="${i}" aria-label="移除 ${tag}">×</button>
+      </div>`);
+    });
+    if ($('#refTiles')) $('#refTiles').innerHTML = tiles.join('');
 
-  if ($('#mentionChips')) {
-    $('#mentionChips').innerHTML = studioRefs.map((_, i) => {
-      const tag = (isEdit && i === 0) ? '@底图' : `@图片${i + 1}`;
-      return `<button type="button" class="mention-chip" data-mention="${tag}">+ ${tag}</button>`;
-    }).join('');
+    if ($('#mentionChips')) {
+      $('#mentionChips').innerHTML = studioRefs.map((_, i) => {
+        const tag = i === 0 ? '@底图' : `@图片${i + 1}`;
+        return `<button type="button" class="mention-chip" data-mention="${tag}">+ ${tag}</button>`;
+      }).join('');
+    }
+  } else {
+    if ($('#refTiles')) $('#refTiles').innerHTML = '';
+    if ($('#mentionChips')) $('#mentionChips').innerHTML = '';
   }
 
   const completedWorks = worksItems.filter(w => w.state === 'completed' && w.thumb_data_url);
@@ -587,9 +626,10 @@ async function ensureStageMedia(work) {
   if (ACTIVE_STATES.has(work.state)) {
     imgEl.hidden = true;
     phEl.hidden = false;
-    phEl.innerHTML = `<span class="spinner" style="width:30px;height:30px"></span>
+    phEl.innerHTML = `<div class="stage-spinner" aria-hidden="true"></div>
       <p class="stage-empty-title">${esc(states[work.state] || '正在生成图像')}…</p>
-      <p class="stage-empty-sub">任务号 ${esc(work.task_id)} · 系统正每 3 秒自动同步生成进度，出图后将自动呈现高清成片</p>`;
+      <p class="stage-empty-sub">任务号 ${esc(work.task_id)} · 系统正每 3 秒自动同步生成进度，出图后将自动呈现高清成片</p>
+      <div class="stage-loading-frame" aria-hidden="true"></div>`;
     contBtn.disabled = true;
     dlBtn.setAttribute('aria-disabled', 'true');
     dlBtn.removeAttribute('href');
@@ -664,7 +704,7 @@ function renderFilmstrip() {
     return;
   }
   strip.innerHTML = candidates.map(w => `
-    <div class="film-thumb ${w.call_id === activeWorkId ? 'active' : ''}" data-film-id="${esc(w.call_id)}" title="${esc(w.prompt || w.task_id)}">
+    <div class="film-thumb ${w.call_id === activeWorkId ? 'active' : ''} ${isRunningWork(w) ? 'is-running' : ''}" data-film-id="${esc(w.call_id)}" title="${esc(w.prompt || w.task_id)}">
       ${w.thumb_data_url ? `<img src="${esc(w.thumb_data_url)}" alt="${esc(w.task_id)}">` : `<span>${isRunningWork(w) ? '生成中' : esc(shortModel(w.model_id))}</span>`}
     </div>
   `).join('');
@@ -702,11 +742,12 @@ function hydrateWorkToStudio(work, forceEditWithOutput = false) {
   if ($('#paramNo')) $('#paramNo').value = p.negative_prompt ?? '';
   if ($('#paramPersonalize')) $('#paramPersonalize').value = p.personalize ?? '';
 
+  showSubmitFeedback('');
   if (forceEditWithOutput) {
     studioRefs = work.thumb_data_url
       ? [{ source_call_id: work.call_id, thumb: work.thumb_data_url }]
       : [];
-  } else if (Array.isArray(work.input_thumbs) && work.input_thumbs.length) {
+  } else if (studioMode === 'edit' && Array.isArray(work.input_thumbs) && work.input_thumbs.length) {
     studioRefs = work.input_thumbs.slice(0, 4).map(u => ({ data_url: u, thumb: u }));
   } else {
     studioRefs = [];
@@ -791,13 +832,18 @@ async function uploadReferenceFiles(files) {
 async function submitStudioGeneration() {
   if (submittingStudio || uploadingRef || disposed) return;
   const promptText = ($('#promptInput')?.value || '').trim();
+  showSubmitFeedback('');
   if (!promptText) {
-    notice('请先输入提示词或编辑指令。');
+    const msg = '请先输入提示词或编辑指令。';
+    notice(msg);
+    showSubmitFeedback(msg, '', false);
     $('#promptInput')?.focus();
     return;
   }
   if (studioMode === 'edit' && studioRefs.length < 1) {
-    notice('编辑图像模式至少需要添加 1 张参考底图（可本地上传、粘贴图片或从我的作品选入）。');
+    const msg = '编辑图像模式至少需要添加 1 张参考底图（可本地上传、粘贴图片或从我的作品选入）。';
+    notice(msg);
+    showSubmitFeedback(msg, '', false);
     return;
   }
 
@@ -825,11 +871,13 @@ async function submitStudioGeneration() {
   if (vNo !== '') params.negative_prompt = vNo;
   if (vPers !== '') params.personalize = vPers;
 
-  const inputs = studioRefs.slice(0, 4).map(r => {
-    if (r.input_id) return { input_id: r.input_id };
-    if (r.source_call_id) return { source_call_id: r.source_call_id };
-    return { data_url: r.data_url || r.thumb };
-  });
+  const inputs = studioMode === 'edit'
+    ? studioRefs.slice(0, 4).map(r => {
+        if (r.input_id) return { input_id: r.input_id };
+        if (r.source_call_id) return { source_call_id: r.source_call_id };
+        return { data_url: r.data_url || r.thumb };
+      })
+    : [];
 
   submittingStudio = true;
   syncStudioUI();
@@ -855,7 +903,7 @@ async function submitStudioGeneration() {
       params,
       source: 'studio_ui',
       thumb_data_url: null,
-      input_thumbs: studioRefs.map(r => r.thumb),
+      input_thumbs: studioMode === 'edit' ? studioRefs.map(r => r.thumb) : [],
       gallery_hidden: false,
       cleanup_kind: '',
       budget: { amount: null, unit: 'USD' },
@@ -867,7 +915,9 @@ async function submitStudioGeneration() {
     renderStage();
     scheduleActivePoll();
   } catch (e) {
-    notice(errorText(e));
+    const msg = errorText(e);
+    notice(msg);
+    showSubmitFeedback(msg, e?.message || '', true);
   } finally {
     submittingStudio = false;
     syncStudioUI();
@@ -1314,7 +1364,7 @@ if (!sdk?.app?.request || !sdk?.navigation || !bridge) {
   }, { signal: events.signal });
 
   document.addEventListener('paste', e => {
-    if (disposed || !visible || activePage !== 'studio') return;
+    if (disposed || !visible || activePage !== 'studio' || studioMode !== 'edit') return;
     const items = Array.from(e.clipboardData?.items || []);
     const imgFiles = items.filter(it => it.kind === 'file' && /^image\/(png|jpeg|webp)$/i.test(it.type)).map(it => it.getAsFile()).filter(Boolean);
     if (imgFiles.length) {
@@ -1487,9 +1537,15 @@ if (!sdk?.app?.request || !sdk?.navigation || !bridge) {
       return;
     }
 
+    if (e.target.closest('[data-close-feedback]')) {
+      showSubmitFeedback('');
+      return;
+    }
+
     // Studio mode tabs (创建图像 | 编辑图像)
     const modeBtn = e.target.closest('[data-mode]');
     if (modeBtn) {
+      showSubmitFeedback('');
       studioMode = modeBtn.dataset.mode;
       if (studioMode === 'edit' && studioRefs.length === 0) {
         const cur = worksItems.find(w => w.call_id === activeWorkId && w.state === 'completed' && w.thumb_data_url);

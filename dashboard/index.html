@@ -102,9 +102,9 @@
             </div>
           </div>
 
-          <div class="rail-box">
+          <div class="rail-box" id="refBox" hidden>
             <div class="rail-box-head">
-              <span class="rail-box-title" id="refTitle">参考垫图 (0/4 · 可选)</span>
+              <span class="rail-box-title" id="refTitle">编辑参考图 (0/4 · 首张为 @底图)</span>
               <div class="rail-head-actions">
                 <label class="text-action file-label">本地上传<input id="localFileInput" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden></label>
                 <button type="button" class="text-action" id="openHistoryDrawerBtn">从我的作品选入</button>
@@ -196,7 +196,9 @@
         </div>
 
         <div class="rail-footer">
+          <div class="submit-feedback" id="submitFeedback" role="alert" hidden></div>
           <button type="button" class="generate-cta" id="submitBtn">
+            <span class="btn-spinner" id="submitSpinner" aria-hidden="true" hidden></span>
             <span id="submitLabel">生成图像</span>
             <span class="cta-price num" id="ctaPrice">$0.056</span>
           </button>
