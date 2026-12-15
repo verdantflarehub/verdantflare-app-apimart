@@ -38,6 +38,7 @@ let accountFilter = '', fromDate = '', toDate = '', media = '';
 // Works & Studio workbench state
 let worksItems = [];
 let worksSearchText = '', worksModel = 'all', worksMode = 'all', worksStateTab = 'all';
+let cleanCandidates = [], cleanupSnapshot = [], cleanupBusy = false, worksCleanNoticeText = '';
 let studioMode = 'generate'; // 'generate' | 'edit'
 let selectedModel = 'midjourney-v8.2';
 let selectedAccountId = '';
@@ -190,6 +191,7 @@ function errorText(e) {
     budget_exceeded: '已超出账号设定的累计预算上限。',
     daily_limit_reached: '已达到账号设定的今日调用次数上限。',
     request_too_large: '上传图片体积过大，请使用较小尺寸图片重试。',
+    invalid_cleanup_request: '清理请求参数无效，请刷新作品列表后重试。',
   };
   return map[e?.message] || '操作结果未确认，请重新读取核对；未自动重复提交。';
 }
@@ -253,13 +255,28 @@ function updateHeaderUI() {
 }
 
 /* ==================== PAGE 1: 我的作品 ==================== */
+function setWorksCleanNotice(text) {
+  worksCleanNoticeText = text || '';
+  const el = $('#worksCleanNotice');
+  if (el) {
+    el.textContent = worksCleanNoticeText;
+    el.hidden = !worksCleanNoticeText;
+  }
+}
+
+function isRunningWork(w) {
+  return ACTIVE_STATES.has(w.state) && w.cleanup_kind !== 'review';
+}
+
 function filteredWorks() {
   const q = worksSearchText.trim().toLowerCase();
   return worksItems.filter(w => {
+    if (w.gallery_hidden) return false;
     if (worksModel !== 'all' && w.model_id !== worksModel) return false;
     if (worksMode !== 'all' && w.operation !== worksMode) return false;
     if (worksStateTab === 'completed' && w.state !== 'completed') return false;
-    if (worksStateTab === 'active' && !ACTIVE_STATES.has(w.state)) return false;
+    if (worksStateTab === 'active' && !isRunningWork(w)) return false;
+    if (worksStateTab === 'review' && w.cleanup_kind !== 'review') return false;
     if (worksStateTab === 'failed' && !FAILED_STATES.has(w.state)) return false;
     if (q) {
       const hay = `${w.task_id || ''} ${w.call_id || ''} ${w.prompt || ''} ${w.model_id || ''}`.toLowerCase();
@@ -269,15 +286,84 @@ function filteredWorks() {
   });
 }
 
+function cleanupSelection() {
+  const dlg = $('#cleanup-dialog');
+  if (!dlg) return [];
+  const checkedKinds = new Set(
+    Array.from(dlg.querySelectorAll('input[type="checkbox"]:checked')).map(c => c.value)
+  );
+  return cleanupSnapshot.filter(item => checkedKinds.has(item.kind));
+}
+
+function syncCleanupDialogUI() {
+  const confirmBtn = $('#cleanupConfirmBtn');
+  if (!confirmBtn) return;
+  const n = cleanupSelection().length;
+  confirmBtn.disabled = n === 0 || cleanupBusy;
+  confirmBtn.textContent = cleanupBusy ? '正在核对…' : `确认清理（${n}）`;
+}
+
+function openCleanupDialog() {
+  const dlg = $('#cleanup-dialog');
+  if (!dlg || !cleanCandidates.length || cleanupBusy) return;
+  cleanupSnapshot = cleanCandidates.slice(0, 200).map(w => ({
+    call_id: w.call_id,
+    task_id: w.task_id,
+    kind: w.cleanup_kind,
+  }));
+  const reviewCount = cleanupSnapshot.filter(t => t.kind === 'review').length;
+  const failedCount = cleanupSnapshot.filter(t => t.kind === 'failed').length;
+  if ($('#cleanupReviewCount')) $('#cleanupReviewCount').textContent = `${reviewCount} 项`;
+  if ($('#cleanupFailedCount')) $('#cleanupFailedCount').textContent = `${failedCount} 项`;
+  dlg.querySelectorAll('input[type="checkbox"]').forEach(c => {
+    const count = c.value === 'review' ? reviewCount : failedCount;
+    c.disabled = count === 0;
+    c.checked = count > 0;
+  });
+  syncCleanupDialogUI();
+  dlg.showModal();
+}
+
+async function applyWorksCleanup() {
+  const dlg = $('#cleanup-dialog');
+  const items = cleanupSelection();
+  if (!dlg || !items.length || cleanupBusy || disposed) return;
+  cleanupBusy = true;
+  if ($('#cleanupCancelBtn')) $('#cleanupCancelBtn').disabled = true;
+  dlg.querySelectorAll('input[type="checkbox"]').forEach(c => { c.disabled = true; });
+  if ($('#worksCleanOpenBtn')) $('#worksCleanOpenBtn').disabled = true;
+  syncCleanupDialogUI();
+  let message = '清理结果未确认，请刷新后核对。';
+  try {
+    const res = await call('POST', '/calls/cleanup', { items });
+    if (res && Number.isInteger(res.removed)) {
+      message = `已找回 ${res.recovered} 张图片，移出 ${res.removed} 条记录，保留 ${res.kept} 条记录。`;
+      await load();
+      if (readFailures > 0) message += ' 列表更新失败，请刷新。';
+    }
+  } catch {
+    // A lost response can follow a successful conditional write.
+  } finally {
+    cleanupBusy = false;
+    if ($('#cleanupCancelBtn')) $('#cleanupCancelBtn').disabled = false;
+    if (dlg.open) dlg.close();
+    setWorksCleanNotice(message);
+    renderWorks();
+  }
+}
+
 function renderWorks() {
-  const countAll = worksItems.length;
-  const countDone = worksItems.filter(w => w.state === 'completed').length;
-  const countActive = worksItems.filter(w => ACTIVE_STATES.has(w.state)).length;
-  const countFailed = worksItems.filter(w => FAILED_STATES.has(w.state)).length;
+  const visibleWorks = worksItems.filter(w => !w.gallery_hidden);
+  const countAll = visibleWorks.length;
+  const countDone = visibleWorks.filter(w => w.state === 'completed').length;
+  const countActive = visibleWorks.filter(isRunningWork).length;
+  const countReview = visibleWorks.filter(w => w.cleanup_kind === 'review').length;
+  const countFailed = visibleWorks.filter(w => FAILED_STATES.has(w.state)).length;
 
   if ($('#wCountAll')) $('#wCountAll').textContent = String(countAll);
   if ($('#wCountDone')) $('#wCountDone').textContent = String(countDone);
   if ($('#wCountActive')) $('#wCountActive').textContent = String(countActive);
+  if ($('#wCountReview')) $('#wCountReview').textContent = String(countReview);
   if ($('#wCountFailed')) $('#wCountFailed').textContent = String(countFailed);
   if ($('#worksCountBadge')) $('#worksCountBadge').textContent = String(countDone);
 
@@ -285,13 +371,24 @@ function renderWorks() {
     chip.classList.toggle('active', chip.dataset.wstate === worksStateTab);
   });
 
+  const cleanNoticeEl = $('#worksCleanNotice');
+  if (cleanNoticeEl) {
+    cleanNoticeEl.textContent = worksCleanNoticeText;
+    cleanNoticeEl.hidden = !worksCleanNoticeText;
+  }
+
   const grid = $('#worksGrid');
   if (!grid) return;
   const list = filteredWorks();
+  cleanCandidates = list.filter(w => w.cleanup_kind === 'review' || w.cleanup_kind === 'failed');
+  if ($('#worksCleanOpenBtn')) {
+    $('#worksCleanOpenBtn').disabled = cleanCandidates.length === 0 || cleanupBusy;
+  }
+
   if (!list.length) {
     grid.innerHTML = `<div class="empty" style="grid-column:1/-1">
-      <h2>${worksItems.length ? '没有匹配筛选条件的作品' : '暂无 APIMart 渠道作品'}</h2>
-      <p>${worksItems.length ? '请调整模型、模式或状态筛选条件后重试。' : '通过 Image MCP 或本工作台「创建与编辑」提交的生成成片将自动汇聚于此。'}</p>
+      <h2>${visibleWorks.length ? '没有匹配筛选条件的作品' : '暂无 APIMart 渠道作品'}</h2>
+      <p>${visibleWorks.length ? '请调整模型、模式或状态筛选条件后重试。' : '通过 Image MCP 或本工作台「创建与编辑」提交的生成成片将自动汇聚于此。'}</p>
       <button type="button" class="btn primary" data-goto-studio>+ 前往创建与编辑</button>
     </div>`;
     resize();
@@ -303,15 +400,19 @@ function renderWorks() {
     const srcLabel = w.source === 'studio_ui' ? 'UI 创作' : 'Image MCP';
     const cost = workCostLabel(w);
     const isDone = w.state === 'completed';
-    const isActive = ACTIVE_STATES.has(w.state);
+    const isReview = w.cleanup_kind === 'review';
+    const isActive = isRunningWork(w);
     const statusClass = isDone ? '' : FAILED_STATES.has(w.state) ? 'danger' : 'warn';
-    const errReason = reasons[w.reason_code] || (typeof w.error === 'object' && w.error ? w.error.message : '') || states[w.state] || w.state;
+    const statusLabelText = isReview ? '待核对' : (states[w.state] || w.state);
+    const errReason = reasons[w.reason_code] || (typeof w.error === 'object' && w.error ? w.error.message : '') || statusLabelText;
 
     let thumbInner = '';
     if (w.thumb_data_url) {
       thumbInner = `<img src="${esc(w.thumb_data_url)}" alt="${esc(w.prompt || w.task_id)}" loading="lazy">`;
     } else if (isActive) {
       thumbInner = `<div class="thumb-placeholder"><span class="spinner"></span><span>${esc(states[w.state] || '生成中')}…</span></div>`;
+    } else if (isReview) {
+      thumbInner = `<div class="thumb-placeholder"><span>等待核对结果</span></div>`;
     } else {
       thumbInner = `<div class="thumb-placeholder"><span>${esc(errReason)}</span></div>`;
     }
@@ -319,7 +420,7 @@ function renderWorks() {
     return `<article class="gallery-card" data-work-open="${esc(w.call_id)}">
       <div class="card-thumb">
         ${thumbInner}
-        <span class="pill-overlay pill-status ${statusClass}">${esc(states[w.state] || w.state)}</span>
+        <span class="pill-overlay pill-status ${statusClass}">${esc(statusLabelText)}</span>
         <span class="pill-overlay pill-model num">${esc(shortModel(w.model_id))} · ${esc(ratio)}</span>
         <span class="pill-overlay pill-cost num">${esc(cost)} · ${esc(srcLabel)}</span>
         ${isDone ? `<button type="button" class="card-hover-edit" data-work-edit="${esc(w.call_id)}">✎ 编辑此图</button>` : ''}
@@ -555,14 +656,16 @@ async function ensureStageMedia(work) {
 function renderFilmstrip() {
   const strip = $('#filmstrip');
   if (!strip) return;
-  const candidates = worksItems.filter(w => w.state === 'completed' || ACTIVE_STATES.has(w.state)).slice(0, 16);
+  const candidates = worksItems.filter(w =>
+    !w.gallery_hidden && ((w.state === 'completed' && Boolean(w.thumb_data_url)) || isRunningWork(w))
+  ).slice(0, 16);
   if (!candidates.length) {
     strip.innerHTML = `<span style="font-size:11.5px;color:var(--muted)">暂无历史记录</span>`;
     return;
   }
   strip.innerHTML = candidates.map(w => `
     <div class="film-thumb ${w.call_id === activeWorkId ? 'active' : ''}" data-film-id="${esc(w.call_id)}" title="${esc(w.prompt || w.task_id)}">
-      ${w.thumb_data_url ? `<img src="${esc(w.thumb_data_url)}" alt="${esc(w.task_id)}">` : `<span>${ACTIVE_STATES.has(w.state) ? '生成中' : esc(shortModel(w.model_id))}</span>`}
+      ${w.thumb_data_url ? `<img src="${esc(w.thumb_data_url)}" alt="${esc(w.task_id)}">` : `<span>${isRunningWork(w) ? '生成中' : esc(shortModel(w.model_id))}</span>`}
     </div>
   `).join('');
 }
@@ -753,6 +856,8 @@ async function submitStudioGeneration() {
       source: 'studio_ui',
       thumb_data_url: null,
       input_thumbs: studioRefs.map(r => r.thumb),
+      gallery_hidden: false,
+      cleanup_kind: '',
       budget: { amount: null, unit: 'USD' },
       settlement: { amount: null, unit: 'USD' },
       created_at: new Date().toISOString(),
@@ -772,12 +877,12 @@ async function submitStudioGeneration() {
 function scheduleActivePoll() {
   clearTimeout(pollTimer);
   if (disposed || !visible) return;
-  const hasActive = worksItems.some(w => ACTIVE_STATES.has(w.state));
+  const hasActive = worksItems.some(isRunningWork);
   if (!hasActive) return;
   pollTimer = setTimeout(async () => {
     if (disposed || !visible) return;
     try {
-      const data = await call('POST', '/calls/search', { limit: 100, offset: 0 });
+      const data = await call('POST', '/calls/search', { limit: 100, offset: 0, exclude_hidden: true });
       if (disposed) return;
       worksItems = data.items || [];
       renderWorks();
@@ -887,7 +992,7 @@ async function load() {
       const results = await Promise.allSettled([
         call('POST', '/accounts/search', { offset, limit: 50 }, controller.signal),
         call('GET', '/proxies', undefined, controller.signal),
-        call('POST', '/calls/search', { limit: 100, offset: 0 }, controller.signal),
+        call('POST', '/calls/search', { limit: 100, offset: 0, exclude_hidden: true }, controller.signal),
       ]);
       if (results[0].status === 'rejected') throw results[0].reason;
       if (disposed || !visible || current !== generation) return;
@@ -904,7 +1009,7 @@ async function load() {
       notice('');
     } else {
       const results = await Promise.allSettled([
-        call('POST', '/calls/search', { limit: 100, offset: 0 }, controller.signal),
+        call('POST', '/calls/search', { limit: 100, offset: 0, exclude_hidden: true }, controller.signal),
         call('POST', '/accounts/search', { offset: 0, limit: 50 }, controller.signal),
       ]);
       if (results[0].status === 'rejected') throw results[0].reason;
@@ -916,8 +1021,11 @@ async function load() {
       }
       if (!studioHydratedOnce && worksItems.length) {
         studioHydratedOnce = true;
-        const firstDone = worksItems.find(w => w.state === 'completed') || worksItems[0];
-        activeWorkId = firstDone.call_id;
+        const firstValid = worksItems.find(w => !w.gallery_hidden && ((w.state === 'completed' && w.thumb_data_url) || isRunningWork(w)));
+        activeWorkId = firstValid ? firstValid.call_id : null;
+      } else if (activeWorkId && !worksItems.some(w => w.call_id === activeWorkId)) {
+        const fallback = worksItems.find(w => !w.gallery_hidden && ((w.state === 'completed' && w.thumb_data_url) || isRunningWork(w)));
+        activeWorkId = fallback ? fallback.call_id : null;
       }
       render();
       notice('');
@@ -1196,6 +1304,7 @@ if (!sdk?.app?.request || !sdk?.navigation || !bridge) {
       void load();
     } else if (e.target.id === 'worksSearch') {
       worksSearchText = e.target.value;
+      setWorksCleanNotice('');
       renderWorks();
     }
   }, { signal: events.signal });
@@ -1217,6 +1326,7 @@ if (!sdk?.app?.request || !sdk?.navigation || !bridge) {
   document.addEventListener('input', e => {
     if (e.target.id === 'worksSearch' && !composing) {
       worksSearchText = e.target.value;
+      setWorksCleanNotice('');
       clearTimeout(worksSearchTimer);
       worksSearchTimer = setTimeout(renderWorks, 120);
       return;
@@ -1255,9 +1365,13 @@ if (!sdk?.app?.request || !sdk?.navigation || !bridge) {
   }, { signal: events.signal });
 
   document.addEventListener('change', e => {
+    if (e.target.closest?.('#cleanup-dialog')) {
+      syncCleanupDialogUI();
+      return;
+    }
     const id = e.target.id, v = e.target.value;
-    if (id === 'worksModelFilter') { worksModel = v; renderWorks(); return; }
-    if (id === 'worksModeFilter') { worksMode = v; renderWorks(); return; }
+    if (id === 'worksModelFilter') { worksModel = v; setWorksCleanNotice(''); renderWorks(); return; }
+    if (id === 'worksModeFilter') { worksMode = v; setWorksCleanNotice(''); renderWorks(); return; }
     if (id === 'modelSelect') { selectedModel = v; syncStudioUI(); return; }
     if (id === 'accountSelect') { selectedAccountId = v; return; }
     if (id === 'localFileInput') {
@@ -1322,8 +1436,21 @@ if (!sdk?.app?.request || !sdk?.navigation || !bridge) {
       await switchPage('works');
       return;
     }
+    if (e.target.closest('#worksCleanOpenBtn')) {
+      openCleanupDialog();
+      return;
+    }
+    if (e.target.closest('#cleanupCancelBtn')) {
+      if (!cleanupBusy) $('#cleanup-dialog')?.close();
+      return;
+    }
+    if (e.target.closest('#cleanupConfirmBtn')) {
+      await applyWorksCleanup();
+      return;
+    }
     if (e.target.closest('#worksReloadBtn')) {
       readFailures = 0;
+      setWorksCleanNotice('');
       await load();
       return;
     }
@@ -1332,6 +1459,7 @@ if (!sdk?.app?.request || !sdk?.navigation || !bridge) {
     const wStateBtn = e.target.closest('[data-wstate]');
     if (wStateBtn) {
       worksStateTab = wStateBtn.dataset.wstate;
+      setWorksCleanNotice('');
       renderWorks();
       return;
     }
@@ -1524,6 +1652,10 @@ if (!sdk?.app?.request || !sdk?.navigation || !bridge) {
       offset += 50;
       await load();
     }
+  }, { signal: events.signal });
+
+  $('#cleanup-dialog')?.addEventListener('cancel', e => {
+    if (cleanupBusy) e.preventDefault();
   }, { signal: events.signal });
 
   window.addEventListener('offline', () => {

@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import base64
+from collections import Counter
 from contextlib import nullcontext
+from datetime import datetime, timedelta, UTC
 from decimal import Decimal
 import io
 import json
 import math
 import os
 import re
+import threading
 import time
 from urllib.parse import urlsplit
 
@@ -37,6 +40,7 @@ _INLINE_DRAFT = re.compile(r'(?:^|\s)--draft(?:\s|$)', re.IGNORECASE)
 _INLINE_STYLE_RAW = re.compile(r'(?:^|\s)--style\s+raw(?:\s|$)', re.IGNORECASE)
 _INLINE_THINKING = re.compile(r'(?:^|\s)--thinking(?:\s|$)', re.IGNORECASE)
 _SREF_TOKEN = re.compile(r'^(?:\d+|random)$', re.IGNORECASE)
+_SAFE_PROVIDER_TASK_ID = re.compile(r'^[A-Za-z0-9._:-]{1,256}$')
 
 
 def _optional_https_url(value, field_name: str) -> str | None:
@@ -307,6 +311,9 @@ class Execution:
     def __init__(self, calls, client, *, transport=None, sleep_fn=None):
         self.calls, self.client, self.transport = calls, client, transport
         self.sleep_fn = sleep_fn or time.sleep
+        self.started_at = datetime.now(UTC)
+        self._active_lock = threading.Lock()
+        self._active_counts: Counter[str] = Counter()
         self.models = {m.strip() for m in os.environ.get('APIMART_IMAGE_MODELS', DEFAULT_MODELS).split(',') if m.strip()}
         if not self.models or not self.models <= MODELS:
             raise ValueError('invalid_image_models')
@@ -315,6 +322,21 @@ class Execution:
         with calls.store.connect() as db:
             db.execute('CREATE TABLE IF NOT EXISTS channel_results ('
                        'call_id TEXT PRIMARY KEY, ciphertext BLOB NOT NULL, created_at TEXT NOT NULL)')
+
+    def mark_active(self, call_id: str) -> None:
+        with self._active_lock:
+            self._active_counts[call_id] += 1
+
+    def unmark_active(self, call_id: str) -> None:
+        with self._active_lock:
+            if self._active_counts[call_id] <= 1:
+                self._active_counts.pop(call_id, None)
+            else:
+                self._active_counts[call_id] -= 1
+
+    def is_call_active(self, call_id: str) -> bool:
+        with self._active_lock:
+            return self._active_counts.get(call_id, 0) > 0
 
     def request(self, value, model):
         prompt = value['prompt']
@@ -399,7 +421,7 @@ class Execution:
                 if not img_resp.is_success:
                     raise ValueError('image_download_failed')
                 return _decode_image_bytes(img_resp.content)
-            if status in {'failed', 'error', 'cancelled', 'canceled'}:
+            if status in {'failed', 'failure', 'error', 'cancelled', 'canceled'}:
                 detail = _extract_error_detail(data)
                 lower = (detail or '').lower()
                 reason = 'image_safety' if any(k in lower for k in ('safety', 'policy', 'banned', 'nsfw', 'moderation')) else 'upstream_failed'
@@ -472,6 +494,13 @@ class Execution:
         return row, fresh, value, model
 
     def execute_reserved(self, organization, row, value, model, *, async_mode=False):
+        self.mark_active(row['id'])
+        try:
+            self._execute_reserved_inner(organization, row, value, model, async_mode=async_mode)
+        finally:
+            self.unmark_active(row['id'])
+
+    def _execute_reserved_inner(self, organization, row, value, model, *, async_mode=False):
         try:
             base, key = origin(row['api_url']), self.calls.credential(row)
             endpoint, arguments = self.request(value, model)
@@ -587,3 +616,204 @@ class Execution:
         if result is None:
             raise Conflict('result_not_available')
         return {**self.calls.project(row), 'image': json.loads(self.calls.store.cipher.decrypt(result['ciphertext']))}
+
+    def _probe_upstream_task(self, organization: str, row: dict, provider_task_id: str) -> tuple[str, dict | None]:
+        if not _SAFE_PROVIDER_TASK_ID.fullmatch(provider_task_id):
+            return 'unknown', None
+        try:
+            base, key = origin(row['api_url']), self.calls.credential(row)
+            proxy_cfg = json.loads(row['proxy_json']) if row.get('proxy_json') else {'mode': 'direct'}
+            if self.transport is None and proxy_cfg != {'mode': 'direct'}:
+                return 'unknown', None
+            headers = {'Authorization': 'Bearer ' + key, 'Accept': 'application/json'}
+            with self.transport(organization, proxy_cfg) if self.transport else nullcontext(self.client) as client:
+                resp = client.get(f'{base}/tasks/{provider_task_id}', headers=headers, timeout=15, follow_redirects=False)
+                if not resp.is_success:
+                    return 'unknown', None
+                data = resp.json()
+                status = _extract_status(data)
+                if status in {'completed', 'succeeded', 'success'}:
+                    urls = _extract_image_urls(data)
+                    if not urls:
+                        return 'unknown', None
+                    img_resp = client.get(urls[0], timeout=30, follow_redirects=True)
+                    if not img_resp.is_success:
+                        return 'unknown', None
+                    return 'recovered', _decode_image_bytes(img_resp.content)
+                if status in {'failed', 'failure', 'error', 'cancelled', 'canceled'}:
+                    detail = _extract_error_detail(data)
+                    lower = (detail or '').lower()
+                    reason = (
+                        'image_safety'
+                        if any(k in lower for k in ('safety', 'policy', 'banned', 'nsfw', 'moderation'))
+                        else 'upstream_failed'
+                    )
+                    return 'failed', {'reason_code': reason, 'detail': detail}
+                return 'unknown', None
+        except Exception:
+            return 'unknown', None
+
+    def cleanup_calls(self, organization: str, items: list[dict], *, started_at: datetime | None = None) -> dict:
+        recovered, removed, kept = 0, 0, 0
+        processed_ids: set[str] = set()
+        ref_started_at = started_at or self.started_at
+        for item in items:
+            raw_call_id = (item.get('call_id') or '').strip()
+            raw_task_id = (item.get('task_id') or '').strip()
+            req_kind = item.get('kind')
+            try:
+                row = self.calls.find_call(organization, raw_call_id or raw_task_id)
+            except KeyError:
+                kept += 1
+                continue
+            if (raw_call_id and row['id'] != raw_call_id) or (raw_task_id and row['task_id'] != raw_task_id):
+                kept += 1
+                continue
+            call_id = row['id']
+            if call_id in processed_ids:
+                kept += 1
+                continue
+            processed_ids.add(call_id)
+
+            now_utc = datetime.now(UTC)
+            if bool(row.get('gallery_hidden')) or self.calls.cleanup_kind(row, now_dt=now_utc) != req_kind:
+                kept += 1
+                continue
+
+            existing_output = None
+            with self.calls.store.connect() as db:
+                res_row = db.execute('SELECT ciphertext FROM channel_results WHERE call_id=?', (call_id,)).fetchone()
+            if res_row is not None:
+                try:
+                    decrypted = json.loads(self.calls.store.cipher.decrypt(res_row['ciphertext']))
+                    if isinstance(decrypted, dict) and decrypted.get('data'):
+                        existing_output = decrypted
+                except Exception:
+                    existing_output = None
+
+            if existing_output is not None:
+                thumb = row.get('thumb_data_url')
+                if not thumb:
+                    try:
+                        thumb = make_webp_thumb(existing_output['data'], max_edge=360, quality=82)
+                    except Exception:
+                        thumb = None
+                if row.get('state') != 'completed' or not row.get('thumb_data_url'):
+                    ts = now()
+                    with self.calls.store.connect() as db:
+                        db.execute(
+                            "UPDATE channel_calls SET state='completed', accepted=1, gallery_hidden=0, "
+                            "thumb_data_url=COALESCE(?, thumb_data_url), reason_code=NULL, error_json=NULL, "
+                            "finished_at=COALESCE(finished_at, ?), updated_at=?, revision=revision+1 "
+                            "WHERE organization_id=? AND id=?",
+                            (thumb, ts, ts, organization, call_id),
+                        )
+                recovered += 1
+                continue
+
+            if req_kind == 'failed':
+                with self.calls.store.connect() as db:
+                    cur = db.execute(
+                        "UPDATE channel_calls SET gallery_hidden=1 "
+                        "WHERE organization_id=? AND id=? AND state IN ('failed', 'rejected') "
+                        "AND COALESCE(gallery_hidden, 0)=0",
+                        (organization, call_id),
+                    )
+                    changed = cur.rowcount
+                if changed == 1:
+                    removed += 1
+                else:
+                    kept += 1
+                continue
+
+            if self.is_call_active(call_id):
+                kept += 1
+                continue
+
+            provider_task_id = (row.get('provider_request_id') or '').strip()
+            if not provider_task_id:
+                created_dt = None
+                raw_created = row.get('created_at')
+                if isinstance(raw_created, str) and raw_created:
+                    try:
+                        created_dt = datetime.fromisoformat(raw_created)
+                        if created_dt.tzinfo is None:
+                            created_dt = created_dt.replace(tzinfo=UTC)
+                    except (ValueError, TypeError):
+                        created_dt = None
+                if (
+                    row.get('state') == 'queued'
+                    and created_dt is not None
+                    and created_dt < ref_started_at
+                    and (now_utc - created_dt) >= timedelta(minutes=30)
+                ):
+                    ts = now()
+                    with self.calls.store.connect() as db:
+                        cur = db.execute(
+                            "UPDATE channel_calls SET state='failed', reason_code='upstream_failed', "
+                            "gallery_hidden=1, finished_at=COALESCE(finished_at, ?), updated_at=?, revision=revision+1 "
+                            "WHERE organization_id=? AND id=? AND state='queued' "
+                            "AND (provider_request_id IS NULL OR provider_request_id='') "
+                            "AND COALESCE(gallery_hidden, 0)=0",
+                            (ts, ts, organization, call_id),
+                        )
+                        changed = cur.rowcount
+                    if changed == 1:
+                        removed += 1
+                    else:
+                        kept += 1
+                else:
+                    kept += 1
+                continue
+
+            outcome, info = self._probe_upstream_task(organization, row, provider_task_id)
+            if outcome == 'recovered' and info is not None:
+                thumb = None
+                try:
+                    thumb = make_webp_thumb(info['data'], max_edge=360, quality=82)
+                except Exception:
+                    thumb = None
+                ts = now()
+                encrypted = self.calls.store.cipher.encrypt(json.dumps(info).encode())
+                with self.calls.store.connect() as db:
+                    db.execute('BEGIN IMMEDIATE')
+                    exists = db.execute(
+                        'SELECT 1 FROM channel_calls WHERE organization_id=? AND id=?',
+                        (organization, call_id),
+                    ).fetchone()
+                    if exists is None:
+                        kept += 1
+                        continue
+                    db.execute('INSERT OR REPLACE INTO channel_results VALUES (?,?,?)', (call_id, encrypted, ts))
+                    db.execute(
+                        "UPDATE channel_calls SET state='completed', accepted=1, gallery_hidden=0, "
+                        "provider_request_id=COALESCE(?, provider_request_id), "
+                        "thumb_data_url=COALESCE(?, thumb_data_url), reason_code=NULL, error_json=NULL, "
+                        "finished_at=COALESCE(finished_at, ?), updated_at=?, revision=revision+1 "
+                        "WHERE organization_id=? AND id=?",
+                        (provider_task_id, thumb, ts, ts, organization, call_id),
+                    )
+                recovered += 1
+            elif outcome == 'failed' and info is not None:
+                reason_code = info['reason_code']
+                detail = info.get('detail')
+                error_json = json.dumps({'code': reason_code, 'message': detail}, ensure_ascii=False) if detail else None
+                ts = now()
+                with self.calls.store.connect() as db:
+                    cur = db.execute(
+                        "UPDATE channel_calls SET state='failed', accepted=COALESCE(accepted, 1), "
+                        "reason_code=?, error_json=COALESCE(?, error_json), gallery_hidden=1, "
+                        "finished_at=COALESCE(finished_at, ?), updated_at=?, revision=revision+1 "
+                        "WHERE organization_id=? AND id=? AND state != 'completed' "
+                        "AND COALESCE(gallery_hidden, 0)=0",
+                        (reason_code, error_json, ts, ts, organization, call_id),
+                    )
+                    changed = cur.rowcount
+                if changed == 1:
+                    removed += 1
+                else:
+                    kept += 1
+            else:
+                kept += 1
+
+        return {'schema_version': 1, 'recovered': recovered, 'removed': removed, 'kept': kept}

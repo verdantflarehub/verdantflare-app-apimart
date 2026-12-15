@@ -53,6 +53,7 @@
           </select>
         </div>
         <div class="bar-group">
+          <button type="button" class="btn" id="worksCleanOpenBtn" disabled>清理</button>
           <button type="button" class="btn" id="worksReloadBtn">刷新</button>
           <button type="button" class="btn primary" id="goStudioBtn">+ 创建 / 编辑图像</button>
         </div>
@@ -63,10 +64,13 @@
           <button type="button" class="status-chip active" data-wstate="all">全部 <span class="num" id="wCountAll">0</span></button>
           <button type="button" class="status-chip" data-wstate="completed">已出图 <span class="num" id="wCountDone">0</span></button>
           <button type="button" class="status-chip" data-wstate="active">进行中 <span class="num" id="wCountActive">0</span></button>
+          <button type="button" class="status-chip" id="worksReviewChip" data-wstate="review">待核对 <span class="num" id="wCountReview">0</span></button>
           <button type="button" class="status-chip" data-wstate="failed">失败 <span class="num" id="wCountFailed">0</span></button>
         </div>
         <span class="num works-scope-hint">仅展示经本 APIMart 渠道产出的 Midjourney 成片</span>
       </div>
+
+      <div id="worksCleanNotice" class="works-clean-notice" role="status" hidden></div>
 
       <div class="works-grid" id="worksGrid" aria-live="polite"></div>
     </section>
@@ -240,6 +244,29 @@
       <div id="content" aria-live="polite"></div>
     </section>
   </main>
+
+  <dialog id="cleanup-dialog" class="cleanup-dialog" aria-labelledby="cleanup-title">
+    <h3 id="cleanup-title">清理任务</h3>
+    <p class="cleanup-desc">仅处理当前筛选范围内的记录。保留图片和执行历史，不会中断生成。</p>
+    <label class="cleanup-option">
+      <input type="checkbox" value="review">
+      <span>
+        <b>待核对任务 · <span id="cleanupReviewCount" class="num">0 项</span></b>
+        <small>找回已生成的图片。确认已结束且无结果的记录将移出作品列表，暂时无法确认的会保留。</small>
+      </span>
+    </label>
+    <label class="cleanup-option">
+      <input type="checkbox" value="failed">
+      <span>
+        <b>已失败任务 · <span id="cleanupFailedCount" class="num">0 项</span></b>
+        <small>将仍处于失败状态且没有图片的记录移出作品列表。</small>
+      </span>
+    </label>
+    <footer class="cleanup-footer">
+      <button type="button" class="btn" id="cleanupCancelBtn">取消</button>
+      <button type="button" class="btn primary" id="cleanupConfirmBtn">确认清理（0）</button>
+    </footer>
+  </dialog>
 
   <dialog id="archive-dialog" aria-labelledby="archive-title">
     <h2 id="archive-title">删除这个账号？</h2>

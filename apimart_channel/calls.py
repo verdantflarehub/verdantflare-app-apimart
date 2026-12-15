@@ -114,6 +114,8 @@ class Calls:
                     db.execute(f'ALTER TABLE channel_calls ADD COLUMN {name} {kind}')
             if 'source' not in columns:
                 db.execute("ALTER TABLE channel_calls ADD COLUMN source TEXT NOT NULL DEFAULT 'mcp'")
+            if 'gallery_hidden' not in columns:
+                db.execute('ALTER TABLE channel_calls ADD COLUMN gallery_hidden INTEGER NOT NULL DEFAULT 0')
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS channel_staged_inputs (
                   input_id TEXT PRIMARY KEY,
@@ -125,6 +127,29 @@ class Calls:
                 CREATE INDEX IF NOT EXISTS channel_staged_inputs_org_created
                   ON channel_staged_inputs(organization_id, created_at);
             ''')
+
+    @staticmethod
+    def cleanup_kind(row, *, now_dt: datetime | None = None) -> str:
+        if bool(row.get('gallery_hidden')):
+            return ''
+        state = row.get('state')
+        if state in ('failed', 'rejected'):
+            return 'failed'
+        if state == 'acceptance_unknown':
+            return 'review'
+        if state in ('queued', 'in_queue', 'in_progress'):
+            raw_created = row.get('created_at')
+            if isinstance(raw_created, str) and raw_created:
+                try:
+                    created_dt = datetime.fromisoformat(raw_created)
+                    if created_dt.tzinfo is None:
+                        created_dt = created_dt.replace(tzinfo=UTC)
+                    ref_now = now_dt or datetime.now(UTC)
+                    if (ref_now - created_dt) >= timedelta(minutes=30):
+                        return 'review'
+                except (ValueError, TypeError):
+                    pass
+        return ''
 
     @staticmethod
     def project(row):
@@ -148,6 +173,7 @@ class Calls:
                 input_thumbs = []
         except (ValueError, TypeError):
             input_thumbs = []
+        gallery_hidden = bool(row.get('gallery_hidden'))
         return {'schema_version': 1, 'call_id': row['id'], 'task_id': row['task_id'],
                 'account_id': row['account_id'], 'model_id': row['model_id'],
                 'account_name': row.get('account_name'), 'account_status': row.get('account_status'),
@@ -162,6 +188,8 @@ class Calls:
                 'source': row.get('source') or 'mcp',
                 'thumb_data_url': row.get('thumb_data_url'),
                 'input_thumbs': input_thumbs,
+                'gallery_hidden': gallery_hidden,
+                'cleanup_kind': Calls.cleanup_kind(row),
                 'budget': {'amount': row['budget_amount'], 'unit': 'USD', 'source': 'unknown'},
                 'settlement': {'amount': row['settlement_amount'], 'unit': 'USD',
                                'source': row['settlement_source']},
@@ -232,9 +260,11 @@ class Calls:
 
     def list(self, organization, *, account=None, state=None, search='', offset=0, limit=50,
              media=None, created_from=None, created_before=None,
-             model_id=None, operation=None, source=None):
+             model_id=None, operation=None, source=None, exclude_hidden=False):
         if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError('invalid_pagination')
+        if type(exclude_hidden) is not bool:
+            raise ValueError('invalid_filter')
         if state is not None and state not in {'acceptance_unknown', 'queued', 'in_queue', 'in_progress',
                                                'completed', 'failed', 'rejected'}:
             raise ValueError('invalid_state')
@@ -261,6 +291,8 @@ class Calls:
         if all(bounds) and bounds[0] >= bounds[1]:
             raise ValueError('invalid_date_range')
         where, values = ['c.organization_id=?'], [organization]
+        if exclude_hidden:
+            where.append('COALESCE(c.gallery_hidden, 0)=0')
         if account:
             where.append('c.account_id=?')
             values.append(account)

@@ -179,6 +179,42 @@ class APIMart:
             source='studio_ui', initial_state='queued',
         )
 
+    @staticmethod
+    def validate_cleanup_items(raw: dict) -> list[dict]:
+        if not isinstance(raw, dict) or set(raw) != {'items'}:
+            raise APIError('invalid_cleanup_request', 400)
+        items = raw.get('items')
+        if not isinstance(items, list) or not (1 <= len(items) <= 200):
+            raise APIError('invalid_cleanup_request', 400)
+        seen_keys: set[str] = set()
+        normalized: list[dict] = []
+        for item in items:
+            if not isinstance(item, dict) or set(item) - {'task_id', 'call_id', 'kind'}:
+                raise APIError('invalid_cleanup_request', 400)
+            kind = item.get('kind')
+            if kind not in {'review', 'failed'}:
+                raise APIError('invalid_cleanup_request', 400)
+            raw_call = item.get('call_id')
+            raw_task = item.get('task_id')
+            call_id = None
+            task_id = None
+            if raw_call is not None:
+                if not isinstance(raw_call, str) or not (1 <= len(raw_call.strip()) <= 256):
+                    raise APIError('invalid_cleanup_request', 400)
+                call_id = raw_call.strip()
+            if raw_task is not None:
+                if not isinstance(raw_task, str) or not (1 <= len(raw_task.strip()) <= 256):
+                    raise APIError('invalid_cleanup_request', 400)
+                task_id = raw_task.strip()
+            if not call_id and not task_id:
+                raise APIError('invalid_cleanup_request', 400)
+            dedup_key = f'call:{call_id}' if call_id else f'task:{task_id}'
+            if dedup_key in seen_keys:
+                raise APIError('invalid_cleanup_request', 400)
+            seen_keys.add(dedup_key)
+            normalized.append({'call_id': call_id, 'task_id': task_id, 'kind': kind})
+        return normalized
+
     def validate_proxy(self, organization, value):
         value = proxy_reference(value)
         if value['mode'] == 'proxy':
@@ -300,7 +336,7 @@ def create_app(service=None, token=None):
                 allowed_filters = {
                     'account_id', 'state', 'search', 'limit', 'offset',
                     'media', 'created_from', 'created_before',
-                    'model_id', 'operation', 'source',
+                    'model_id', 'operation', 'source', 'exclude_hidden',
                 }
                 if set(query) - allowed_filters:
                     raise ValueError('invalid_filter')
@@ -310,6 +346,17 @@ def create_app(service=None, token=None):
                             query[key] = int(value)
                         if type(query[key]) is not int:
                             raise ValueError('invalid_pagination')
+                    elif key == 'exclude_hidden':
+                        if request.method == 'GET' and isinstance(value, str):
+                            low_val = value.strip().lower()
+                            if low_val in {'true', '1'}:
+                                query[key] = True
+                            elif low_val in {'false', '0'}:
+                                query[key] = False
+                            else:
+                                raise ValueError('invalid_filter')
+                        if type(query[key]) is not bool:
+                            raise ValueError('invalid_filter')
                     elif not isinstance(value, str) or len(value) > 200:
                         raise ValueError('invalid_filter')
                 if 'account_id' in query:
@@ -342,6 +389,14 @@ def create_app(service=None, token=None):
                     code = str(err) if re.fullmatch(r'[a-z][a-z0-9_]{0,63}', str(err)) else 'invalid_request'
                     raise APIError(code, 400) from None
                 return response(media_doc)
+            if path == '/v1/calls/cleanup':
+                try:
+                    value = await body(request, limit=65536)
+                except (ValueError, TypeError):
+                    raise APIError('invalid_cleanup_request', 400) from None
+                items = service.validate_cleanup_items(value)
+                cleaned = await run_in_threadpool(service.execution.cleanup_calls, org, items)
+                return response(cleaned)
             if path == '/v1/calls/submit':
                 value = await body(request, limit=1048576)
                 try:
@@ -356,11 +411,17 @@ def create_app(service=None, token=None):
                     code = str(err) if re.fullmatch(r'[a-z][a-z0-9_]{0,63}', str(err)) else 'invalid_request'
                     raise APIError(code, 400) from None
                 if fresh:
-                    future = service.bg_executor.submit(
-                        service.execution.execute_reserved,
-                        org, row, norm_value, resolved_model,
-                        async_mode=True,
-                    )
+                    service.execution.mark_active(row['id'])
+                    try:
+                        future = service.bg_executor.submit(
+                            service.execution.execute_reserved,
+                            org, row, norm_value, resolved_model,
+                            async_mode=True,
+                        )
+                    except Exception:
+                        service.execution.unmark_active(row['id'])
+                        raise
+                    future.add_done_callback(lambda _fut, cid=row['id']: service.execution.unmark_active(cid))
 
                     async def _track_bg(fut):
                         try:
@@ -460,6 +521,7 @@ def create_app(service=None, token=None):
         Route('/v1/calls/inputs', manage, methods=['POST']),
         Route('/v1/calls/media', manage, methods=['POST']),
         Route('/v1/calls/submit', manage, methods=['POST']),
+        Route('/v1/calls/cleanup', manage, methods=['POST']),
         Route('/v1/accounts', manage, methods=['GET', 'POST']),
         Route('/v1/accounts/search', manage, methods=['POST']),
         Route('/v1/accounts/{account_id:uuid}', manage, methods=['GET', 'PATCH', 'DELETE']),

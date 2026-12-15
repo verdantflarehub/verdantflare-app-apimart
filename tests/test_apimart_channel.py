@@ -1,4 +1,5 @@
 import base64
+from datetime import datetime, timedelta, UTC
 import io
 import json
 import os
@@ -82,6 +83,23 @@ class APIMartChannelTests(unittest.TestCase):
                 })
             if str(request.url) == 'https://cdn.apimart.ai/output/mj_1.png':
                 return httpx.Response(200, content=self.png, headers={'content-type': 'image/png'})
+            if request.url.path == '/v1/tasks/task_mj_fail_01' and request.method == 'GET':
+                return httpx.Response(200, json={
+                    'code': 200,
+                    'data': {
+                        'task_id': 'task_mj_fail_01',
+                        'status': 'FAILURE',
+                        'fail_reason': 'safety policy triggered',
+                    },
+                })
+            if request.url.path == '/v1/tasks/task_mj_pending_01' and request.method == 'GET':
+                return httpx.Response(200, json={
+                    'code': 200,
+                    'data': {
+                        'task_id': 'task_mj_pending_01',
+                        'status': 'processing',
+                    },
+                })
             return httpx.Response(404, json={'error': 'not_found'})
 
         self.http = httpx.Client(transport=httpx.MockTransport(handler))
@@ -121,11 +139,11 @@ class APIMartChannelTests(unittest.TestCase):
         return acc_id
 
     def test_health_and_capabilities(self):
-        self.assertEqual(__version__, '0.1.9')
+        self.assertEqual(__version__, '0.1.10')
         h = self.mgmt.get('/health')
         self.assertEqual(h.status_code, 200)
         self.assertEqual(h.json()['service'], 'apimart-channel')
-        self.assertEqual(h.json()['version'], '0.1.9')
+        self.assertEqual(h.json()['version'], '0.1.10')
 
         caps = self.exec.get('/v1/capabilities', headers={
             'Authorization': f'Bearer {self.exec_token}',
@@ -135,7 +153,7 @@ class APIMartChannelTests(unittest.TestCase):
         body = caps.json()
         self.assertEqual(body['channel_id'], 'apimart')
         self.assertEqual(body['channel_name'], 'APIMart')
-        self.assertEqual(body['version'], '0.1.9')
+        self.assertEqual(body['version'], '0.1.10')
         models = {item['model_id'] for item in body['capabilities']}
         self.assertEqual(models, {'midjourney-v9', 'midjourney-v8.2', 'midjourney-niji-8'})
         v9_caps = [item for item in body['capabilities'] if item['model_id'] == 'midjourney-v9']
@@ -651,14 +669,213 @@ class APIMartChannelTests(unittest.TestCase):
         self.assertTrue(bounded_body['data_url'].startswith('data:image/webp;base64,'))
         self.assertLessEqual(len(bounded_body['data_url']), 2_700_000)
 
+    def test_works_cleanup_gallery_hidden_recovery_and_ledger_integrity(self):
+        self._create_default_account()
+
+        # Validation guardrails on POST /v1/calls/cleanup
+        bad_empty = self.mgmt.post('/v1/calls/cleanup', headers=self.mgmt_headers, json={'items': []})
+        self.assertEqual(bad_empty.status_code, 400)
+        self.assertEqual(bad_empty.json()['code'], 'INVALID_CLEANUP_REQUEST')
+
+        bad_kind = self.mgmt.post('/v1/calls/cleanup', headers=self.mgmt_headers, json={
+            'items': [{'task_id': 'task-x', 'kind': 'completed'}],
+        })
+        self.assertEqual(bad_kind.status_code, 400)
+        self.assertEqual(bad_kind.json()['code'], 'INVALID_CLEANUP_REQUEST')
+
+        bad_dup = self.mgmt.post('/v1/calls/cleanup', headers=self.mgmt_headers, json={
+            'items': [
+                {'task_id': 'task-dup', 'kind': 'failed'},
+                {'task_id': 'task-dup', 'kind': 'failed'},
+            ],
+        })
+        self.assertEqual(bad_dup.status_code, 400)
+        self.assertEqual(bad_dup.json()['code'], 'INVALID_CLEANUP_REQUEST')
+
+        # 1. Create a normal completed call
+        self.poll_count = 0
+        ok_res = self.exec.post('/v1/calls', headers=self.exec_headers, json={
+            'idempotency_key': 'idem-clean-ok-1',
+            'task_id': 'task-clean-ok-1',
+            'capability': 'image',
+            'model_id': 'midjourney-v8.2',
+            'budget_limit': '0.20',
+            'payload': {'prompt': 'emerald forest waterfall', 'aspect_ratio': '16:9', 'speed': 'fast'},
+        })
+        self.assertEqual(ok_res.status_code, 200, ok_res.text)
+        ok_call_id = ok_res.json()['call_id']
+
+        # 2. Seed deterministic records covering failed, recoverable-with-output, stale queued, and acceptance_unknown
+        stale_created = (datetime.now(UTC) - timedelta(minutes=45)).isoformat()
+        row_failed, _ = self.service.calls.reserve(
+            self.org, 'studio:user-test', 'op-clean-fail-1', 'task-clean-fail-1',
+            'midjourney-v8.2', {'prompt': 'failed sunset'}, None, '0.20',
+            source='studio_ui', initial_state='queued',
+        )
+        self.service.execution.finish(
+            row_failed['id'], None, reason_code='upstream_failed', error_detail='upstream timeout',
+        )
+
+        # Record marked failed in channel_calls, but channel_results actually has an output image -> must recover, never hide
+        self.poll_count = 0
+        has_img_res = self.exec.post('/v1/calls', headers=self.exec_headers, json={
+            'idempotency_key': 'idem-clean-recover-local',
+            'task_id': 'task-clean-recover-local',
+            'capability': 'image',
+            'model_id': 'midjourney-v8.2',
+            'budget_limit': '0.20',
+            'payload': {'prompt': 'recoverable local artifact', 'aspect_ratio': '1:1', 'speed': 'fast'},
+        })
+        self.assertEqual(has_img_res.status_code, 200)
+        recover_local_id = has_img_res.json()['call_id']
+
+        # Stale queued without provider_request_id predating process start (> 30m)
+        row_stale_q, _ = self.service.calls.reserve(
+            self.org, 'studio:user-test', 'op-clean-stale-q', 'task-clean-stale-q',
+            'midjourney-v8.2', {'prompt': 'stale queued before restart'}, None, '0.20',
+            source='studio_ui', initial_state='queued',
+        )
+
+        # acceptance_unknown with upstream completed task_mj_001 -> recover image from upstream
+        row_unk_ok, _ = self.service.calls.reserve(
+            self.org, 'image-mcp', 'op-clean-unk-ok', 'task-clean-unk-ok',
+            'midjourney-v8.2', {'prompt': 'unknown but completed upstream'}, None, '0.20',
+            source='mcp', initial_state='acceptance_unknown',
+        )
+
+        # acceptance_unknown with upstream failed task_mj_fail_01 -> transition to failed & hide
+        row_unk_fail, _ = self.service.calls.reserve(
+            self.org, 'image-mcp', 'op-clean-unk-fail', 'task-clean-unk-fail',
+            'midjourney-v8.2', {'prompt': 'unknown and failed upstream'}, None, '0.20',
+            source='mcp', initial_state='acceptance_unknown',
+        )
+
+        # acceptance_unknown without provider_request_id -> unconfirmable, must be kept
+        row_unk_keep, _ = self.service.calls.reserve(
+            self.org, 'image-mcp', 'op-clean-unk-keep', 'task-clean-unk-keep',
+            'midjourney-v8.2', {'prompt': 'unknown without provider id'}, None, '0.20',
+            source='mcp', initial_state='acceptance_unknown',
+        )
+
+        with self.service.calls.store.connect() as db:
+            db.execute(
+                "UPDATE channel_calls SET budget_amount='0.056', settlement_amount='0.056', settlement_source='provider' WHERE id=?",
+                (ok_call_id,),
+            )
+            db.execute(
+                "UPDATE channel_calls SET budget_amount='0.056', settlement_amount='0.012', settlement_source='provider' WHERE id=?",
+                (row_failed['id'],),
+            )
+            db.execute(
+                "UPDATE channel_calls SET state='failed', thumb_data_url=NULL, reason_code='upstream_timeout' WHERE id=?",
+                (recover_local_id,),
+            )
+            db.execute(
+                "UPDATE channel_calls SET created_at=?, updated_at=? WHERE id=?",
+                (stale_created, stale_created, row_stale_q['id']),
+            )
+            db.execute(
+                "UPDATE channel_calls SET provider_request_id='task_mj_001' WHERE id=?",
+                (row_unk_ok['id'],),
+            )
+            db.execute(
+                "UPDATE channel_calls SET provider_request_id='task_mj_fail_01' WHERE id=?",
+                (row_unk_fail['id'],),
+            )
+
+        # Before cleanup: gallery search (exclude_hidden=True) sees all 7 records with accurate cleanup_kind
+        pre_gallery = self.mgmt.post('/v1/calls/search', headers=self.mgmt_headers, json={'exclude_hidden': True})
+        self.assertEqual(pre_gallery.status_code, 200, pre_gallery.text)
+        pre_map = {item['call_id']: item for item in pre_gallery.json()['items']}
+        self.assertEqual(pre_gallery.json()['total'], 7)
+        self.assertEqual(pre_map[ok_call_id]['cleanup_kind'], '')
+        self.assertEqual(pre_map[row_failed['id']]['cleanup_kind'], 'failed')
+        self.assertEqual(pre_map[recover_local_id]['cleanup_kind'], 'failed')
+        self.assertEqual(pre_map[row_stale_q['id']]['cleanup_kind'], 'review')
+        self.assertEqual(pre_map[row_unk_ok['id']]['cleanup_kind'], 'review')
+        self.assertEqual(pre_map[row_unk_fail['id']]['cleanup_kind'], 'review')
+        self.assertEqual(pre_map[row_unk_keep['id']]['cleanup_kind'], 'review')
+
+        # Active background task must NOT be interrupted or hidden during review cleanup
+        self.service.execution.mark_active(row_stale_q['id'])
+        try:
+            active_clean = self.mgmt.post('/v1/calls/cleanup', headers=self.mgmt_headers, json={
+                'items': [{'task_id': 'task-clean-stale-q', 'kind': 'review'}],
+            })
+            self.assertEqual(active_clean.status_code, 200, active_clean.text)
+            self.assertEqual(active_clean.json(), {'schema_version': 1, 'recovered': 0, 'removed': 0, 'kept': 1})
+        finally:
+            self.service.execution.unmark_active(row_stale_q['id'])
+
+        # Execute full batch cleanup across failed & review items (ensure poll_count >= 2 so task_mj_001 returns completed)
+        self.poll_count = 2
+        clean_resp = self.mgmt.post('/v1/calls/cleanup', headers=self.mgmt_headers, json={
+            'items': [
+                {'task_id': 'task-clean-fail-1', 'kind': 'failed'},
+                {'call_id': recover_local_id, 'kind': 'failed'},
+                {'task_id': 'task-clean-stale-q', 'kind': 'review'},
+                {'call_id': row_unk_ok['id'], 'kind': 'review'},
+                {'task_id': 'task-clean-unk-fail', 'kind': 'review'},
+                {'task_id': 'task-clean-unk-keep', 'kind': 'review'},
+            ],
+        })
+        self.assertEqual(clean_resp.status_code, 200, clean_resp.text)
+        # Expected:
+        # - recover_local_id -> recovered (1)
+        # - row_unk_ok -> recovered from upstream GET /v1/tasks/task_mj_001 (2)
+        # - row_failed -> removed/hidden (1)
+        # - row_stale_q -> closed as failed & removed/hidden (2)
+        # - row_unk_fail -> confirmed FAILURE upstream & removed/hidden (3)
+        # - row_unk_keep -> kept unhidden (1)
+        self.assertEqual(clean_resp.json(), {
+            'schema_version': 1,
+            'recovered': 2,
+            'removed': 3,
+            'kept': 1,
+        })
+
+        # After cleanup: gallery view (exclude_hidden=True) returns ONLY the 4 unhidden records (3 completed + 1 kept review)
+        post_gallery = self.mgmt.post('/v1/calls/search', headers=self.mgmt_headers, json={'exclude_hidden': True})
+        self.assertEqual(post_gallery.status_code, 200, post_gallery.text)
+        self.assertEqual(post_gallery.json()['total'], 4)
+        gallery_map = {item['call_id']: item for item in post_gallery.json()['items']}
+        self.assertEqual(set(gallery_map), {ok_call_id, recover_local_id, row_unk_ok['id'], row_unk_keep['id']})
+        self.assertEqual(gallery_map[recover_local_id]['state'], 'completed')
+        self.assertFalse(gallery_map[recover_local_id]['gallery_hidden'])
+        self.assertTrue(gallery_map[recover_local_id]['thumb_data_url'].startswith('data:image/webp;base64,'))
+        self.assertEqual(gallery_map[row_unk_ok['id']]['state'], 'completed')
+        self.assertTrue(gallery_map[row_unk_ok['id']]['thumb_data_url'].startswith('data:image/webp;base64,'))
+        self.assertEqual(gallery_map[row_unk_keep['id']]['state'], 'acceptance_unknown')
+        self.assertEqual(gallery_map[row_unk_keep['id']]['cleanup_kind'], 'review')
+
+        # Ledger view (without exclude_hidden) MUST still return all 7 records and full budget/settlement totals!
+        ledger = self.mgmt.post('/v1/calls/search', headers=self.mgmt_headers, json={'limit': 50, 'offset': 0})
+        self.assertEqual(ledger.status_code, 200, ledger.text)
+        ledger_body = ledger.json()
+        self.assertEqual(ledger_body['total'], 7)
+        self.assertEqual(ledger_body['summary']['task_count'], 7)
+        self.assertEqual(ledger_body['summary']['budget']['amount'], '0.112')
+        self.assertEqual(ledger_body['summary']['settlement']['amount'], '0.068')
+        ledger_map = {item['call_id']: item for item in ledger_body['items']}
+        self.assertTrue(ledger_map[row_failed['id']]['gallery_hidden'])
+        self.assertEqual(ledger_map[row_failed['id']]['cleanup_kind'], '')
+        self.assertEqual(ledger_map[row_failed['id']]['settlement']['amount'], '0.012')
+        self.assertEqual(ledger_map[row_failed['id']]['reason_code'], 'upstream_failed')
+        self.assertTrue(ledger_map[row_stale_q['id']]['gallery_hidden'])
+        self.assertEqual(ledger_map[row_stale_q['id']]['state'], 'failed')
+        self.assertEqual(ledger_map[row_stale_q['id']]['reason_code'], 'upstream_failed')
+        self.assertTrue(ledger_map[row_unk_fail['id']]['gallery_hidden'])
+        self.assertEqual(ledger_map[row_unk_fail['id']]['state'], 'failed')
+        self.assertEqual(ledger_map[row_unk_fail['id']]['reason_code'], 'image_safety')
+
     def test_dashboard_assets_build_and_internal_endpoints(self):
         repo_root = Path(__file__).resolve().parents[1]
         source_dir = repo_root / 'dashboard'
         out_dir = Path(self._tmp.name) / 'built-dashboard'
         decl = build_dashboard(source_dir, out_dir, __version__)
         self.assertEqual(decl['appId'], 'apimart')
-        self.assertEqual(decl['appVersion'], '0.1.9')
-        assets = DashboardAssets(out_dir, version='0.1.9')
+        self.assertEqual(decl['appVersion'], '0.1.10')
+        assets = DashboardAssets(out_dir, version='0.1.10')
         self.assertIn('index.html', assets.files)
 
         old_env = os.environ.get('APIMART_DASHBOARD_DIR')
@@ -668,7 +885,7 @@ class APIMartChannelTests(unittest.TestCase):
             auth_only = {'Authorization': f'Bearer {self.mgmt_token}'}
             d_resp = client.get('/internal/dashboard-declaration', headers=auth_only)
             self.assertEqual(d_resp.status_code, 200, d_resp.text)
-            self.assertEqual(d_resp.json()['appVersion'], '0.1.9')
+            self.assertEqual(d_resp.json()['appVersion'], '0.1.10')
 
             i_resp = client.get('/internal/dashboard-index', headers=auth_only)
             self.assertEqual(i_resp.status_code, 200, i_resp.text)
@@ -681,6 +898,8 @@ class APIMartChannelTests(unittest.TestCase):
             self.assertIn('我的作品', html_text)
             self.assertIn('创建与编辑', html_text)
             self.assertIn('渠道管理', html_text)
+            self.assertIn('cleanup-dialog', html_text)
+            self.assertIn('清理任务', html_text)
             for asset_path in files_map:
                 a_resp = client.get(f'/internal/dashboard/{asset_path}', headers=auth_only)
                 self.assertEqual(a_resp.status_code, 200)

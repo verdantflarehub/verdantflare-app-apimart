@@ -315,6 +315,16 @@ button.quiet { background: transparent !important; border-color: transparent !im
 .status-chip:hover { color: var(--ink); border-color: var(--line-strong); }
 .status-chip.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
 
+.works-clean-notice {
+  margin-bottom: 12px;
+  padding: 10px 14px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--line));
+  background: var(--accent-soft);
+  color: var(--ink);
+  font-size: 12.5px;
+}
+
 .works-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(264px, 1fr));
@@ -1122,6 +1132,69 @@ dialog {
 dialog::backdrop { background: var(--vf-scrim); }
 dialog h2 { margin-bottom: 8px; }
 dialog .actions { justify-content: flex-end; margin-top: 16px; }
+
+.cleanup-dialog {
+  width: min(440px, calc(100% - 32px));
+  margin: auto;
+  padding: 22px;
+  border-radius: 16px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  color: var(--ink);
+  font-size: 13px;
+  box-shadow: var(--vf-shadow-popover);
+}
+.cleanup-dialog h3 { font-size: 15px; font-weight: 700; }
+.cleanup-dialog .cleanup-desc {
+  color: var(--muted);
+  margin: 6px 0 12px;
+  line-height: 1.6;
+  font-size: 12px;
+}
+.cleanup-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 13px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  margin: 10px 0;
+  cursor: pointer;
+  background: var(--panel);
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+.cleanup-option:has(input:checked) {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+.cleanup-option:has(input:disabled) {
+  opacity: .56;
+  cursor: default;
+}
+.cleanup-option input[type="checkbox"] {
+  accent-color: var(--accent);
+  margin-top: 3px;
+  flex: none;
+}
+.cleanup-option b {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+.cleanup-option small {
+  display: block;
+  color: var(--muted);
+  margin-top: 5px;
+  line-height: 1.58;
+  font-size: 12px;
+}
+.cleanup-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 18px;
+}
 
 .lightbox-dialog {
   width: min(1160px, calc(100vw - 36px));
