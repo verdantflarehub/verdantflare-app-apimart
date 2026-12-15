@@ -233,7 +233,12 @@
             <p class="stage-empty-sub">支持 Midjourney v9 / v8.2 / Niji 8，产出的 4 宫格候选将在此处居中呈现</p>
           </div>
           <div class="candidate-quad" id="quadBox" hidden></div>
-          <img id="singleStageImg" class="stage-single-img" alt="APIMart 生成成片" hidden>
+          <div class="stage-single-wrap" id="singleStageWrap" hidden>
+            <button type="button" class="stage-nav-btn prev" id="singlePrevBtn" aria-label="上一张候选" title="上一张 (←)">‹</button>
+            <img id="singleStageImg" class="stage-single-img" alt="APIMart 生成成片">
+            <button type="button" class="stage-nav-btn next" id="singleNextBtn" aria-label="下一张候选" title="下一张 (→)">›</button>
+            <div class="stage-single-dots" id="singleStageDots"></div>
+          </div>
         </div>
 
         <div class="session-strip-bar">

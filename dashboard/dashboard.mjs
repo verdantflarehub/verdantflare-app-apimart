@@ -842,14 +842,35 @@ function updateDownloadLink(dlBtn, work, idx, res) {
   dlBtn.removeAttribute('aria-disabled');
 }
 
+function parseAspectRatioValue(ratioText) {
+  const m = String(ratioText || '').trim().match(/^(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)$/);
+  if (!m) return 1;
+  const w = Number(m[1]), h = Number(m[2]);
+  return (w > 0 && h > 0) ? (w / h) : 1;
+}
+
+function stepSingleCandidate(delta) {
+  const work = worksItems.find(w => w.call_id === activeWorkId && w.state === 'completed');
+  if (!work) return;
+  const outCount = Math.max(1, Math.min(4, Number(work.output_count || 1)));
+  if (outCount <= 1) return;
+  selectedCellIdx = (selectedCellIdx + delta + outCount) % outCount;
+  stageView = 'single';
+  renderStage();
+}
+
 async function ensureStageMedia(work) {
+  const wrapEl = $('#singleStageWrap');
   const imgEl = $('#singleStageImg');
+  const prevBtn = $('#singlePrevBtn');
+  const nextBtn = $('#singleNextBtn');
+  const dotsEl = $('#singleStageDots');
   const quadBox = $('#quadBox');
   const phEl = $('#stagePlaceholder');
   const dlBtn = $('#downloadBtn');
   const contBtn = $('#continueEditBtn');
   const viewSwitch = $('#stageViewSwitch');
-  if (!imgEl || !quadBox || !phEl || !dlBtn || !contBtn) return;
+  if (!wrapEl || !imgEl || !quadBox || !phEl || !dlBtn || !contBtn) return;
 
   if ($('#selCellNum')) $('#selCellNum').textContent = String(selectedCellIdx + 1);
   if ($('#editCellNum')) $('#editCellNum').textContent = String(selectedCellIdx + 1);
@@ -857,7 +878,7 @@ async function ensureStageMedia(work) {
   $('#viewSingleBtn')?.classList.toggle('active', stageView === 'single');
 
   if (!work) {
-    imgEl.hidden = true;
+    wrapEl.hidden = true;
     quadBox.hidden = true;
     phEl.hidden = false;
     if (viewSwitch) viewSwitch.hidden = true;
@@ -877,7 +898,7 @@ async function ensureStageMedia(work) {
   $('#stageMeta').textContent = `${work.model_id} · ${ratio} · ${spLabel} (${cost})${flags ? ' · ' + flags : ''} · ${work.task_id}`;
 
   if (ACTIVE_STATES.has(work.state)) {
-    imgEl.hidden = true;
+    wrapEl.hidden = true;
     quadBox.hidden = true;
     phEl.hidden = false;
     if (viewSwitch) viewSwitch.hidden = true;
@@ -898,7 +919,7 @@ async function ensureStageMedia(work) {
 
   if (FAILED_STATES.has(work.state)) {
     const errMsg = (typeof work.error === 'object' && work.error ? work.error.message : '') || reasons[work.reason_code] || '上游执行未完成';
-    imgEl.hidden = true;
+    wrapEl.hidden = true;
     quadBox.hidden = true;
     phEl.hidden = false;
     if (viewSwitch) viewSwitch.hidden = true;
@@ -922,9 +943,15 @@ async function ensureStageMedia(work) {
 
   const token = ++mediaLoadToken;
   if (effectiveView === 'quad') {
-    imgEl.hidden = true;
+    wrapEl.hidden = true;
     phEl.hidden = true;
     quadBox.hidden = false;
+    const cellAr = parseAspectRatioValue(ratio);
+    const cols = cellAr < 0.85 ? outCount : 2;
+    const rows = cellAr < 0.85 ? 1 : Math.ceil(outCount / 2);
+    quadBox.style.setProperty('--quad-cols', String(cols));
+    quadBox.style.setProperty('--quad-rows', String(rows));
+    quadBox.style.setProperty('--quad-ar', String((cellAr * cols) / rows));
     const indices = Array.from({ length: outCount }, (_, i) => i);
     quadBox.innerHTML = indices.map(i => {
       const fullRes = mediaCache.get(stageMediaKey(work.call_id, i, false));
@@ -971,11 +998,23 @@ async function ensureStageMedia(work) {
   }
 
   quadBox.hidden = true;
+  const showNav = outCount > 1;
+  if (prevBtn) prevBtn.hidden = !showNav;
+  if (nextBtn) nextBtn.hidden = !showNav;
+  if (dotsEl) {
+    dotsEl.hidden = !showNav;
+    dotsEl.innerHTML = showNav
+      ? Array.from({ length: outCount }, (_, i) =>
+          `<button type="button" class="stage-single-dot num ${i === selectedCellIdx ? 'active' : ''}" data-single-dot="${i}">#${i + 1}</button>`
+        ).join('')
+      : '';
+  }
+
   const cachedFull = mediaCache.get(stageMediaKey(work.call_id, selectedCellIdx, false));
   if (cachedFull) {
     phEl.hidden = true;
     imgEl.src = cachedFull.data_url;
-    imgEl.hidden = false;
+    wrapEl.hidden = false;
     updateDownloadLink(dlBtn, work, selectedCellIdx, cachedFull);
     return;
   }
@@ -985,9 +1024,9 @@ async function ensureStageMedia(work) {
   if (cachedThumb) {
     phEl.hidden = true;
     imgEl.src = cachedThumb;
-    imgEl.hidden = false;
+    wrapEl.hidden = false;
   } else {
-    imgEl.hidden = true;
+    wrapEl.hidden = true;
     phEl.hidden = false;
     phEl.innerHTML = `<span class="spinner"></span><p class="stage-empty-sub">正在读取候选 #${selectedCellIdx + 1} 高清原图…</p>`;
   }
@@ -997,7 +1036,7 @@ async function ensureStageMedia(work) {
     if (disposed || token !== mediaLoadToken) return;
     phEl.hidden = true;
     imgEl.src = res.data_url;
-    imgEl.hidden = false;
+    wrapEl.hidden = false;
     updateDownloadLink(dlBtn, work, selectedCellIdx, res);
   } catch {
     if (disposed || token !== mediaLoadToken) return;
@@ -1728,6 +1767,19 @@ if (!sdk?.app?.request || !sdk?.navigation || !bridge) {
     }
   }, { signal: events.signal });
 
+  document.addEventListener('keydown', e => {
+    if (disposed || !visible || activePage !== 'studio' || stageView !== 'single') return;
+    const tag = (e.target?.tagName || '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.target?.isContentEditable) return;
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      stepSingleCandidate(-1);
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      stepSingleCandidate(1);
+    }
+  }, { signal: events.signal });
+
   document.addEventListener('paste', e => {
     if (disposed || !visible || activePage !== 'studio' || studioMode !== 'edit') return;
     const items = Array.from(e.clipboardData?.items || []);
@@ -2012,6 +2064,21 @@ if (!sdk?.app?.request || !sdk?.navigation || !bridge) {
     const sview = e.target.closest('[data-sview]');
     if (sview) {
       stageView = sview.dataset.sview;
+      renderStage();
+      return;
+    }
+    if (e.target.closest('#singlePrevBtn')) {
+      stepSingleCandidate(-1);
+      return;
+    }
+    if (e.target.closest('#singleNextBtn')) {
+      stepSingleCandidate(1);
+      return;
+    }
+    const sdot = e.target.closest('[data-single-dot]');
+    if (sdot) {
+      selectedCellIdx = Number(sdot.dataset.singleDot);
+      stageView = 'single';
       renderStage();
       return;
     }
