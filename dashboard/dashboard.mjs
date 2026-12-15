@@ -66,6 +66,7 @@ let stageView = 'quad'; // 'quad' | 'single'
 let selectedCellIdx = 0; // 0..3
 let studioHydratedOnce = false;
 let submittingStudio = false;
+let imageMcpSsotReady = true;
 let uploadingRef = false;
 let pollTimer = null;
 const mediaCache = new Map();
@@ -760,10 +761,12 @@ function syncStudioUI() {
 
   const submitBtn = $('#submitBtn');
   const busySubmit = submittingStudio || uploadingRef;
-  if (submitBtn) submitBtn.disabled = busySubmit;
-  if ($('#submitSpinner')) $('#submitSpinner').hidden = !busySubmit;
+  if (submitBtn) submitBtn.disabled = busySubmit || !imageMcpSsotReady;
+  if ($('#submitSpinner')) $('#submitSpinner').hidden = !busySubmit || !imageMcpSsotReady;
   if ($('#submitLabel')) {
-    $('#submitLabel').textContent = submittingStudio
+    $('#submitLabel').textContent = !imageMcpSsotReady
+      ? 'Image MCP 未就绪，已禁止直连提交'
+      : submittingStudio
       ? '正在提交任务…'
       : uploadingRef
         ? '正在上传参考图…'
@@ -1211,6 +1214,10 @@ async function uploadReferenceFiles(files) {
 
 async function submitStudioGeneration() {
   if (submittingStudio || uploadingRef || disposed) return;
+  if (!imageMcpSsotReady) {
+    notice('Image MCP SSOT 未就绪，已禁止绕过 Image MCP 直连提交。', true);
+    return;
+  }
   const promptText = ($('#promptInput')?.value || '').trim();
   showSubmitFeedback('');
   if (!promptText) {
@@ -1441,6 +1448,7 @@ async function load() {
       proxyItems = proxyLoadError ? [] : results[1].value.items;
       readFailures = 0;
       const accData = results[0].value;
+      if (typeof accData.image_mcp_ssot === 'boolean') imageMcpSsotReady = accData.image_mcp_ssot;
       total = accData.total;
       accounts = accData.items.map(accountView);
       if (results[2].status === 'fulfilled') {
@@ -1462,6 +1470,7 @@ async function load() {
       applyCachedThumbs(worksItems);
       syncProjectIdFromData(results[0].value);
       if (results[1].status === 'fulfilled') {
+        if (typeof results[1].value?.image_mcp_ssot === 'boolean') imageMcpSsotReady = results[1].value.image_mcp_ssot;
         accounts = results[1].value.items.map(accountView);
       }
       if (!studioHydratedOnce && worksItems.length) {

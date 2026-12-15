@@ -76,8 +76,10 @@ async def body(request, limit=32768):
 
 class APIMart:
     def __init__(self, store, client=None, *, network=None, sleep_fn=None,
-                 image_mcp_url=None, image_mcp_token=None, image_mcp_client=None):
+                 image_mcp_url=None, image_mcp_token=None, image_mcp_client=None,
+                 allow_local_submit_fallback=False):
         self.accepting = True
+        self.allow_local_submit_fallback = bool(allow_local_submit_fallback)
         self.accounts = Accounts(store)
         self.calls = Calls(store)
         self.client = client or httpx.Client(follow_redirects=False, timeout=15, trust_env=False)
@@ -471,6 +473,8 @@ def create_app(service=None, token=None):
                         allowed_models=service.execution.models,
                     )
                     return response(sub_doc, sub_status)
+                if not service.allow_local_submit_fallback:
+                    raise APIError('image_mcp_required', 503)
                 try:
                     row, fresh, norm_value, resolved_model = await run_in_threadpool(
                         service.prepare_studio_submit, org, actor, value,
@@ -523,7 +527,9 @@ def create_app(service=None, token=None):
                             raise ValueError('invalid_pagination')
                     elif not isinstance(value, str) or len(value) > 200:
                         raise ValueError('invalid_filter')
-                return response(accounts.list(org, **query))
+                payload = accounts.list(org, **query)
+                payload['image_mcp_ssot'] = bool(service.image_mcp.enabled)
+                return response(payload)
             if path == '/v1/accounts':
                 value = await body(request)
                 value['proxy'] = requested_proxy(value.get('proxy'))
