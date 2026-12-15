@@ -18,10 +18,10 @@ concurrency:
   cancel-in-progress: false
 env:
   SERVICE: apimart-channel
-  VERSION: 0.1.8
+  VERSION: 0.1.9
 jobs:
   build:
-    if: github.ref == 'refs/heads/release'
+    if: github.ref == 'refs/heads/release' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:

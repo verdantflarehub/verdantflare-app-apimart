@@ -1,5 +1,6 @@
 """Studio-only management listener and Image MCP execution listener for APIMart."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import hmac
 import json
 import os
@@ -22,6 +23,7 @@ from .profile import origin, usage
 from .store import Store, Conflict
 from .calls import Calls
 from .execution import Execution
+from .image import parse_data_url
 from .dashboard import DashboardAssets
 from .ownership import execution_owner
 from .discovery_lifecycle import configured_publisher, PublicationLifetime, serve_owned_servers
@@ -79,6 +81,103 @@ class APIMart:
         self.client = client or httpx.Client(follow_redirects=False, timeout=15, trust_env=False)
         self.network = network
         self.execution = Execution(self.calls, self.client, transport=self.transport, sleep_fn=sleep_fn)
+        self.bg_executor = ThreadPoolExecutor(max_workers=24, thread_name_prefix='apimart-studio')
+        self.bg_tasks: set[asyncio.Task] = set()
+
+    def prepare_studio_submit(self, organization: str, actor: str, raw: dict, header_idem: str = ''):
+        if not self.accepting:
+            raise APIError('channel_unavailable', 503)
+        allowed_top = {
+            'operation_id', 'account_id', 'model_id', 'action',
+            'prompt', 'params', 'inputs', 'budget_limit',
+        }
+        if not isinstance(raw, dict) or set(raw) - allowed_top:
+            raise APIError('invalid_request', 400)
+        operation_id = raw.get('operation_id') or header_idem
+        if not isinstance(operation_id, str) or not IDENTITY.fullmatch(operation_id):
+            raise APIError('invalid_identity', 400)
+        if header_idem and header_idem != operation_id:
+            raise APIError('idempotency_key_mismatch', 400)
+        raw_account = raw.get('account_id')
+        if raw_account in (None, '', 'default'):
+            account_id = None
+        else:
+            try:
+                account_id = str(uuid.UUID(str(raw_account)))
+            except (ValueError, TypeError):
+                raise APIError('invalid_account_request', 400) from None
+        action = raw.get('action', 'generate')
+        if action not in {'generate', 'edit'}:
+            raise APIError('unsupported_parameter', 400)
+        model_id = raw.get('model_id') or 'midjourney-v8.2'
+        if not isinstance(model_id, str) or model_id not in self.execution.models:
+            raise APIError('capability_not_supported', 400)
+        if action == 'edit' and model_id == 'midjourney-v9':
+            raise APIError('capability_not_supported', 400)
+        inputs = raw.get('inputs', [])
+        if not isinstance(inputs, list) or len(inputs) > 4:
+            raise APIError('invalid_references', 400)
+        if action == 'edit' and not (1 <= len(inputs) <= 4):
+            raise APIError('invalid_references', 400)
+        resolved_images = []
+        for item in inputs:
+            if not isinstance(item, dict) or len(item) != 1:
+                raise APIError('invalid_references', 400)
+            if 'input_id' in item:
+                parsed = self.calls.resolve_staged_input(organization, item['input_id'])
+                resolved_images.append({'mime_type': parsed['mime_type'], 'data': parsed['data']})
+            elif 'source_call_id' in item:
+                resolved_images.append(self.execution.resolve_source_call_image(organization, item['source_call_id']))
+            elif 'data_url' in item:
+                parsed = parse_data_url(item['data_url'], source=True)
+                resolved_images.append({'mime_type': parsed['mime_type'], 'data': parsed['data']})
+            else:
+                raise APIError('invalid_references', 400)
+        params = raw.get('params') if raw.get('params') is not None else {}
+        if not isinstance(params, dict):
+            raise APIError('invalid_payload', 400)
+        allowed_params = {
+            'aspect_ratio', 'speed', 'raw', 'hd', 'thinking',
+            'stylize', 'weird', 'chaos', 'seed', 'sref', 'sw',
+            'negative_prompt', 'personalize', 'budget_limit',
+            'upscale', 'upscale_index',
+        }
+        if set(params) - allowed_params:
+            raise APIError('unsupported_parameter', 400)
+        ceiling = params.get('budget_limit')
+        if ceiling in (None, ''):
+            ceiling = raw.get('budget_limit')
+        if ceiling in (None, ''):
+            ceiling = '1.00'
+        else:
+            ceiling = str(ceiling).strip()
+        exec_payload = {
+            'prompt': raw.get('prompt'),
+            'action': action,
+            'images': resolved_images,
+        }
+        int_fields = {'stylize', 'weird', 'chaos', 'seed', 'sw', 'upscale_index'}
+        for key, val in params.items():
+            if key == 'budget_limit' or val is None or val == '':
+                continue
+            if key == 'sw' and not params.get('sref') and '--sref' not in str(raw.get('prompt') or ''):
+                continue
+            if key in int_fields and isinstance(val, str):
+                stripped = val.strip()
+                if not stripped:
+                    continue
+                if stripped.lstrip('-').isdigit():
+                    val = int(stripped)
+                else:
+                    raise APIError('unsupported_parameter', 400)
+            exec_payload[key] = val
+        task_id = f'imgtask-{uuid.uuid4().hex[:12]}'
+        caller_id = f'studio:{actor}'
+        return self.execution.prepare(
+            organization, caller_id, operation_id, task_id, model_id,
+            exec_payload, account_id, ceiling,
+            source='studio_ui', initial_state='queued',
+        )
 
     def validate_proxy(self, organization, value):
         value = proxy_reference(value)
@@ -198,7 +297,12 @@ def create_app(service=None, token=None):
                                 {'schema_version': 1, 'items': []})
             if path in {'/v1/calls', '/v1/calls/search'}:
                 query = await body(request) if request.method == 'POST' else dict(request.query_params)
-                if set(query) - {'account_id', 'state', 'search', 'limit', 'offset', 'media', 'created_from', 'created_before'}:
+                allowed_filters = {
+                    'account_id', 'state', 'search', 'limit', 'offset',
+                    'media', 'created_from', 'created_before',
+                    'model_id', 'operation', 'source',
+                }
+                if set(query) - allowed_filters:
                     raise ValueError('invalid_filter')
                 for key, value in query.items():
                     if key in {'limit', 'offset'}:
@@ -210,7 +314,70 @@ def create_app(service=None, token=None):
                         raise ValueError('invalid_filter')
                 if 'account_id' in query:
                     query['account'] = query.pop('account_id')
-                return response(service.calls.list(org, **query))
+                return response(await run_in_threadpool(service.calls.list, org, **query))
+            if path == '/v1/calls/inputs':
+                value = await body(request, limit=1048576)
+                if set(value) != {'data_url'} or not isinstance(value.get('data_url'), str):
+                    raise APIError('invalid_image', 400)
+                try:
+                    staged = await run_in_threadpool(service.calls.stage_input, org, value['data_url'])
+                except ValueError as err:
+                    code = str(err) if re.fullmatch(r'[a-z][a-z0-9_]{0,63}', str(err)) else 'invalid_image'
+                    raise APIError(code, 400) from None
+                return response(staged)
+            if path == '/v1/calls/media':
+                value = await body(request)
+                if set(value) - {'call_id', 'kind', 'idx'} or not isinstance(value.get('call_id'), str):
+                    raise APIError('invalid_request', 400)
+                kind = value.get('kind', 'output')
+                idx = value.get('idx', 0)
+                try:
+                    media_doc = await run_in_threadpool(
+                        service.execution.media, org, value['call_id'], kind=kind, idx=idx,
+                    )
+                except KeyError as err:
+                    code = str(err.args[0]) if err.args and re.fullmatch(r'[a-z][a-z0-9_]{0,63}', str(err.args[0])) else 'call_not_found'
+                    raise APIError(code, 404) from None
+                except ValueError as err:
+                    code = str(err) if re.fullmatch(r'[a-z][a-z0-9_]{0,63}', str(err)) else 'invalid_request'
+                    raise APIError(code, 400) from None
+                return response(media_doc)
+            if path == '/v1/calls/submit':
+                value = await body(request, limit=1048576)
+                try:
+                    row, fresh, norm_value, resolved_model = await run_in_threadpool(
+                        service.prepare_studio_submit, org, actor, value,
+                        request.headers.get('idempotency-key', ''),
+                    )
+                except KeyError as err:
+                    code = str(err.args[0]) if err.args and re.fullmatch(r'[a-z][a-z0-9_]{0,63}', str(err.args[0])) else 'input_not_found'
+                    raise APIError(code, 404) from None
+                except ValueError as err:
+                    code = str(err) if re.fullmatch(r'[a-z][a-z0-9_]{0,63}', str(err)) else 'invalid_request'
+                    raise APIError(code, 400) from None
+                if fresh:
+                    future = service.bg_executor.submit(
+                        service.execution.execute_reserved,
+                        org, row, norm_value, resolved_model,
+                        async_mode=True,
+                    )
+
+                    async def _track_bg(fut):
+                        try:
+                            await asyncio.shield(asyncio.wrap_future(fut))
+                        except asyncio.CancelledError:
+                            pass
+
+                    bg_task = asyncio.create_task(_track_bg(future))
+                    service.bg_tasks.add(bg_task)
+                    bg_task.add_done_callback(service.bg_tasks.discard)
+                status_code = 202 if row['state'] in {'queued', 'in_queue', 'in_progress', 'acceptance_unknown'} else 200
+                return response({
+                    'schema_version': 1,
+                    'call_id': row['id'],
+                    'task_id': row['task_id'],
+                    'state': row['state'],
+                }, status_code)
             if path == '/v1/accounts/search' or (path == '/v1/accounts' and request.method == 'GET'):
                 query = await body(request) if request.method == 'POST' else dict(request.query_params)
                 if set(query) - {'search', 'status', 'limit', 'offset'}:
@@ -290,6 +457,9 @@ def create_app(service=None, token=None):
         Route('/internal/dashboard-declaration', manage), Route('/internal/dashboard-index', manage),
         Route('/internal/dashboard/{asset:path}', manage),
         Route('/v1/calls', manage), Route('/v1/calls/search', manage, methods=['POST']),
+        Route('/v1/calls/inputs', manage, methods=['POST']),
+        Route('/v1/calls/media', manage, methods=['POST']),
+        Route('/v1/calls/submit', manage, methods=['POST']),
         Route('/v1/accounts', manage, methods=['GET', 'POST']),
         Route('/v1/accounts/search', manage, methods=['POST']),
         Route('/v1/accounts/{account_id:uuid}', manage, methods=['GET', 'PATCH', 'DELETE']),

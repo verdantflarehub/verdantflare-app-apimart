@@ -5,10 +5,55 @@ import hashlib
 import json
 import uuid
 from decimal import Decimal, InvalidOperation
-from datetime import datetime, UTC
+from datetime import datetime, timedelta, UTC
+from urllib.parse import urlsplit
 
 from .accounts import Accounts
+from .image import make_webp_thumb, parse_data_url
 from .store import Conflict, now
+
+SAFE_PARAM_KEYS = (
+    'aspect_ratio', 'speed', 'raw', 'hd', 'thinking',
+    'stylize', 'weird', 'chaos', 'seed', 'sref', 'sw',
+    'negative_prompt', 'personalize', 'upscale', 'upscale_index',
+)
+
+
+def _sanitize_sref_value(value):
+    def clean_token(tok: str) -> str | None:
+        tok = tok.strip()
+        if not tok:
+            return None
+        parsed = urlsplit(tok)
+        if parsed.scheme in ('http', 'https') and parsed.hostname:
+            port = f':{parsed.port}' if parsed.port else ''
+            return f'{parsed.scheme}://{parsed.hostname}{port}{parsed.path}'
+        return tok
+
+    if isinstance(value, list):
+        cleaned = [c for item in value if isinstance(item, str) and (c := clean_token(item))]
+        return cleaned or None
+    if isinstance(value, str):
+        cleaned = [c for item in value.split() if (c := clean_token(item))]
+        return ' '.join(cleaned) if cleaned else None
+    return None
+
+
+def sanitize_params_for_storage(payload_dict: dict | None) -> dict:
+    if not isinstance(payload_dict, dict):
+        return {}
+    out = {}
+    for key in SAFE_PARAM_KEYS:
+        val = payload_dict.get(key)
+        if val is None or val == '':
+            continue
+        if key == 'sref':
+            cleaned = _sanitize_sref_value(val)
+            if cleaned is not None:
+                out[key] = cleaned
+        else:
+            out[key] = val
+    return out
 
 
 def amount(value):
@@ -62,9 +107,24 @@ class Calls:
             if 'error_json' not in columns:
                 db.execute('ALTER TABLE channel_calls ADD COLUMN error_json TEXT')
             for name, kind in [('diagnostic_code', 'TEXT'), ('diagnostic_stage', 'TEXT'),
-                               ('upstream_status', 'INTEGER')]:
+                               ('upstream_status', 'INTEGER'), ('prompt', 'TEXT'),
+                               ('params_json', 'TEXT'), ('thumb_data_url', 'TEXT'),
+                               ('input_thumbs_json', 'TEXT')]:
                 if name not in columns:
                     db.execute(f'ALTER TABLE channel_calls ADD COLUMN {name} {kind}')
+            if 'source' not in columns:
+                db.execute("ALTER TABLE channel_calls ADD COLUMN source TEXT NOT NULL DEFAULT 'mcp'")
+            db.executescript('''
+                CREATE TABLE IF NOT EXISTS channel_staged_inputs (
+                  input_id TEXT PRIMARY KEY,
+                  organization_id TEXT NOT NULL,
+                  data_ciphertext BLOB NOT NULL,
+                  thumb_data_url TEXT NOT NULL,
+                  created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS channel_staged_inputs_org_created
+                  ON channel_staged_inputs(organization_id, created_at);
+            ''')
 
     @staticmethod
     def project(row):
@@ -76,6 +136,18 @@ class Calls:
         raw_limit = row.get('concurrent_limit')
         concurrent_limit = raw_limit if isinstance(raw_limit, int) and 1 <= raw_limit <= 20 else 4
         error_detail = json.loads(row.get('error_json') or 'null')
+        try:
+            params_obj = json.loads(row.get('params_json') or '{}')
+            if not isinstance(params_obj, dict):
+                params_obj = {}
+        except (ValueError, TypeError):
+            params_obj = {}
+        try:
+            input_thumbs = json.loads(row.get('input_thumbs_json') or '[]')
+            if not isinstance(input_thumbs, list):
+                input_thumbs = []
+        except (ValueError, TypeError):
+            input_thumbs = []
         return {'schema_version': 1, 'call_id': row['id'], 'task_id': row['task_id'],
                 'account_id': row['account_id'], 'model_id': row['model_id'],
                 'account_name': row.get('account_name'), 'account_status': row.get('account_status'),
@@ -85,6 +157,11 @@ class Calls:
                 'state': row['state'], 'accepted': None if row['accepted'] is None else bool(row['accepted']),
                 'revision': row['revision'], 'reason_code': row.get('reason_code') or row.get('diagnostic_code'),
                 'error': error_detail,
+                'prompt': row.get('prompt') or '',
+                'params': params_obj,
+                'source': row.get('source') or 'mcp',
+                'thumb_data_url': row.get('thumb_data_url'),
+                'input_thumbs': input_thumbs,
                 'budget': {'amount': row['budget_amount'], 'unit': 'USD', 'source': 'unknown'},
                 'settlement': {'amount': row['settlement_amount'], 'unit': 'USD',
                                'source': row['settlement_source']},
@@ -106,8 +183,56 @@ class Calls:
             raise KeyError('call_not_found')
         return self.project(row)
 
+    def find_call(self, organization, identifier):
+        if not isinstance(identifier, str) or not identifier.strip():
+            raise KeyError('call_not_found')
+        ident = identifier.strip()
+        with self.store.connect() as db:
+            row = db.execute('SELECT * FROM channel_calls WHERE organization_id=? AND id=?',
+                             (organization, ident)).fetchone()
+            if row is None:
+                row = db.execute(
+                    'SELECT * FROM channel_calls WHERE organization_id=? AND task_id=? '
+                    'ORDER BY created_at DESC, id LIMIT 1',
+                    (organization, ident),
+                ).fetchone()
+        if row is None:
+            raise KeyError('call_not_found')
+        return dict(row)
+
+    def stage_input(self, organization, data_url):
+        parsed = parse_data_url(data_url, source=True)
+        canonical_url = f"data:{parsed['mime_type']};base64,{parsed['data']}"
+        thumb = make_webp_thumb(parsed['data'], max_edge=240, quality=80)
+        ciphertext = self.store.cipher.encrypt(canonical_url.encode('utf-8'))
+        input_id = str(uuid.uuid4())
+        timestamp = now()
+        cutoff = (datetime.now(UTC) - timedelta(hours=2)).isoformat()
+        with self.store.connect() as db:
+            db.execute('DELETE FROM channel_staged_inputs WHERE created_at<?', (cutoff,))
+            db.execute(
+                'INSERT INTO channel_staged_inputs (input_id,organization_id,data_ciphertext,thumb_data_url,created_at) '
+                'VALUES (?,?,?,?,?)',
+                (input_id, organization, ciphertext, thumb, timestamp),
+            )
+        return {'schema_version': 1, 'input_id': input_id, 'thumb_data_url': thumb}
+
+    def resolve_staged_input(self, organization, input_id):
+        if not isinstance(input_id, str) or not input_id.strip():
+            raise KeyError('input_not_found')
+        with self.store.connect() as db:
+            row = db.execute(
+                'SELECT data_ciphertext FROM channel_staged_inputs WHERE organization_id=? AND input_id=?',
+                (organization, input_id.strip()),
+            ).fetchone()
+        if row is None:
+            raise KeyError('input_not_found')
+        data_url = self.store.cipher.decrypt(row['data_ciphertext']).decode('utf-8')
+        return parse_data_url(data_url, source=True)
+
     def list(self, organization, *, account=None, state=None, search='', offset=0, limit=50,
-             media=None, created_from=None, created_before=None):
+             media=None, created_from=None, created_before=None,
+             model_id=None, operation=None, source=None):
         if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
             raise ValueError('invalid_pagination')
         if state is not None and state not in {'acceptance_unknown', 'queued', 'in_queue', 'in_progress',
@@ -115,6 +240,12 @@ class Calls:
             raise ValueError('invalid_state')
         if media not in {None, '', 'image', 'video', 'music', 'speech'}:
             raise ValueError('invalid_media')
+        if operation not in {None, '', 'generate', 'edit'}:
+            raise ValueError('invalid_filter')
+        if source not in {None, '', 'mcp', 'studio_ui'}:
+            raise ValueError('invalid_filter')
+        if model_id not in {None, ''} and (not isinstance(model_id, str) or len(model_id) > 200):
+            raise ValueError('invalid_filter')
         bounds = []
         for value in (created_from, created_before):
             if not value:
@@ -136,9 +267,22 @@ class Calls:
         if state:
             where.append('c.state=?')
             values.append(state)
+        if model_id:
+            where.append('c.model_id=?')
+            values.append(model_id)
+        if operation:
+            where.append('c.action=?')
+            values.append(operation)
+        if source:
+            where.append('c.source=?')
+            values.append(source)
         if search:
-            where.append('(instr(c.task_id,?)>0 OR instr(c.model_id,?)>0 OR instr(c.id,?)>0 OR instr(a.name,?)>0)')
-            values.extend([search] * 4)
+            where.append(
+                '(instr(LOWER(c.task_id),LOWER(?))>0 OR instr(LOWER(c.model_id),LOWER(?))>0 '
+                'OR instr(LOWER(c.id),LOWER(?))>0 OR instr(LOWER(COALESCE(a.name,\'\')),LOWER(?))>0 '
+                'OR instr(LOWER(COALESCE(c.prompt,\'\')),LOWER(?))>0)'
+            )
+            values.extend([search] * 5)
         if media and media != 'image':
             where.append('0=1')
         for bound, comparison in zip(bounds, ('>=', '<')):
@@ -151,14 +295,35 @@ class Calls:
             # Both the page and full-filter summary come from the same read snapshot.
             db.execute('BEGIN')
             amounts = db.execute('SELECT budget_amount,settlement_amount' + query, values).fetchall()
-            rows = db.execute('SELECT c.*,a.name AS account_name,a.status AS account_status' + query +
-                              ' ORDER BY c.created_at DESC,c.id LIMIT ? OFFSET ?',
-                              [*values, limit, offset]).fetchall()
+            raw_rows = db.execute('SELECT c.*,a.name AS account_name,a.status AS account_status' + query +
+                                  ' ORDER BY c.created_at DESC,c.id LIMIT ? OFFSET ?',
+                                  [*values, limit, offset]).fetchall()
             account_options = db.execute('SELECT id AS account_id,name,status FROM channel_accounts '
                                          'WHERE organization_id=? AND (status!="archived" OR EXISTS ('
                                          'SELECT 1 FROM channel_calls c WHERE c.account_id=channel_accounts.id '
                                          'AND c.organization_id=channel_accounts.organization_id)) '
                                          'ORDER BY name,id', (organization,)).fetchall()
+        rows = [dict(r) for r in raw_rows]
+        missing = [r for r in rows if r.get('state') == 'completed' and not r.get('thumb_data_url')]
+        if missing:
+            with self.store.connect() as db:
+                has_res = db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='channel_results'"
+                ).fetchone()
+                if has_res:
+                    for item in missing:
+                        res = db.execute(
+                            'SELECT ciphertext FROM channel_results WHERE call_id=?', (item['id'],)
+                        ).fetchone()
+                        if res is None:
+                            continue
+                        try:
+                            img_obj = json.loads(self.store.cipher.decrypt(res['ciphertext']))
+                            thumb = make_webp_thumb(img_obj['data'], max_edge=360, quality=82)
+                            db.execute('UPDATE channel_calls SET thumb_data_url=? WHERE id=?', (thumb, item['id']))
+                            item['thumb_data_url'] = thumb
+                        except Exception:
+                            continue
         def total(field):
             known = [Decimal(row[field]) for row in amounts if row[field] is not None]
             return {'amount': format(sum(known, Decimal(0)), 'f') if known or not amounts else None,
@@ -168,8 +333,13 @@ class Calls:
                 'summary': {'task_count': len(amounts), 'budget': total('budget_amount'),
                             'settlement': total('settlement_amount')}}
 
-    def reserve(self, organization, caller, operation, task, model, payload, account_id, ceiling, *, action="generate"):
+    search = list
+
+    def reserve(self, organization, caller, operation, task, model, payload, account_id, ceiling, *,
+                action="generate", source="mcp", initial_state="acceptance_unknown"):
         if action not in {'generate', 'edit'}:
+            raise ValueError('invalid_operation')
+        if source not in {'mcp', 'studio_ui'} or initial_state not in {'acceptance_unknown', 'queued'}:
             raise ValueError('invalid_operation')
         # A ceiling is a reservation, never a fabricated preflight estimate or settlement.
         if ceiling is None:
@@ -180,6 +350,20 @@ class Calls:
         canonical = json.dumps([task, model, payload, account_id, ceiling, action],
                                sort_keys=True, separators=(',', ':'), ensure_ascii=False)
         digest = hashlib.sha256(canonical.encode()).hexdigest()
+        prompt_text = str(payload.get('prompt') or '')[:16000] if isinstance(payload, dict) else ''
+        params_json = json.dumps(
+            sanitize_params_for_storage(payload if isinstance(payload, dict) else None),
+            ensure_ascii=False, separators=(',', ':'),
+        )
+        input_thumbs = []
+        if isinstance(payload, dict) and isinstance(payload.get('images'), list):
+            for img_item in payload['images'][:4]:
+                if isinstance(img_item, dict) and img_item.get('data'):
+                    try:
+                        input_thumbs.append(make_webp_thumb(img_item['data'], max_edge=240, quality=80))
+                    except Exception:
+                        continue
+        input_thumbs_json = json.dumps(input_thumbs, separators=(',', ':'))
         with self.store.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             previous = db.execute('SELECT * FROM channel_calls WHERE organization_id=? AND caller_id=? AND operation_id=?',
@@ -227,11 +411,13 @@ class Calls:
             call_id, timestamp = str(uuid.uuid4()), now()
             db.execute('''INSERT INTO channel_calls
                 (id,organization_id,caller_id,operation_id,digest,task_id,account_id,credential_version,
-                 quota_subject_id,model_id,state,reservation_amount,created_at,updated_at,api_url,proxy_json,action,concurrent_limit)
-                VALUES (?,?,?,?,?,?,?,?,?,?,'acceptance_unknown',?,?,?,?,?,?,?)''',
+                 quota_subject_id,model_id,state,reservation_amount,created_at,updated_at,api_url,proxy_json,
+                 action,concurrent_limit,prompt,params_json,source,input_thumbs_json)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
                 (call_id, organization, caller, operation, digest, task, account['id'],
-                 account['credential_version'], account['quota_subject_id'], model, ceiling, timestamp, timestamp,
-                 account['api_url'], account['proxy_json'], action, concurrent_limit))
+                 account['credential_version'], account['quota_subject_id'], model, initial_state,
+                 ceiling, timestamp, timestamp, account['api_url'], account['proxy_json'],
+                 action, concurrent_limit, prompt_text, params_json, source, input_thumbs_json))
             return dict(db.execute('SELECT * FROM channel_calls WHERE id=?', (call_id,)).fetchone()), True
 
     def credential(self, row):
@@ -251,9 +437,10 @@ class Calls:
 
     def diagnosed(self, call_id, stage, code, status=None, request_id=None):
         # Finite codes only: never persist exception text, response bodies or credentials.
-        if stage not in {'prepare', 'transport', 'response', 'decode'} or code not in {
+        if stage not in {'prepare', 'transport', 'response', 'decode', 'poll'} or code not in {
                 'request_preparation_failed', 'proxy_unavailable', 'upstream_timeout',
-                'upstream_transport_error', 'upstream_http_error', 'invalid_image_response'}:
+                'upstream_transport_error', 'upstream_http_error', 'invalid_image_response',
+                'missing_task_id'}:
             raise ValueError('invalid_diagnostic')
         if status is not None and (type(status) is not int or not 100 <= status <= 599):
             raise ValueError('invalid_diagnostic_status')

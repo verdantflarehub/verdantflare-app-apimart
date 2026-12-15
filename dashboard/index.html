@@ -1,11 +1,265 @@
 <!doctype html>
-<html lang="zh-CN" data-embedded="true">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>APIMart · 渠道管理</title><link rel="stylesheet" href="./dashboard.css"></head>
-<body data-embedded="true"><main class="viewport" id="app">
-<nav id="appBreadcrumb" class="breadcrumb" aria-label="面包屑"><span>APIMart</span><span aria-hidden="true">/</span><span aria-current="page">概览</span></nav>
-<div class="topline"><div class="brand"><div class="mark" aria-hidden="true"><svg fill="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg"><path d="M3 19V5h3.6l5.4 7.6L17.4 5H21v14h-3.2V9.8L12 17.6 6.2 9.8V19H3z"/></svg></div><div><h1>APIMart</h1><p class="subtitle">APIMart · Midjourney v9 / v8.2 / Niji 8 API Key 渠道</p></div></div></div>
-<nav id="appTabs" class="tabs" aria-label="APIMart 页面"><a href="#/apps/apimart/" data-route="/">概览</a><a href="#/apps/apimart/log" data-route="/log">日志</a></nav>
-<div id="message" class="vf-banner" role="status" hidden></div><div id="content" aria-live="polite"></div></main>
-<dialog id="archive-dialog" aria-labelledby="archive-title"><h2 id="archive-title">删除这个账号？</h2><p>停止新调用，历史日志和原任务恢复信息仍保留。</p><div class="actions"><button data-close>取消</button><button id="confirm-archive" class="danger">确认删除</button></div></dialog>
-<script type="module" src="./dashboard.mjs"></script></body></html>
+<html lang="zh-CN" data-embedded="true" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>APIMart · 工作台与渠道管理</title>
+  <link rel="stylesheet" href="./dashboard.css">
+</head>
+<body data-embedded="true">
+  <main class="viewport channel-app" id="app">
+    <header class="app-header">
+      <div class="app-title-group">
+        <div class="mark" aria-hidden="true">
+          <svg fill="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+            <path d="M3 19V5h3.6l5.4 7.6L17.4 5H21v14h-3.2V9.8L12 17.6 6.2 9.8V19H3z"/>
+          </svg>
+        </div>
+        <h1 class="app-title">APIMart</h1>
+        <nav id="appBreadcrumb" class="breadcrumb app-crumb" aria-label="面包屑">
+          <span>APIMart</span><span aria-hidden="true">/</span><span aria-current="page">我的作品</span>
+        </nav>
+      </div>
+
+      <nav id="appTabs" class="page-nav" role="tablist" aria-label="APIMart 一级页面">
+        <button type="button" class="page-tab active" id="navWorks" data-page="works" role="tab" aria-selected="true">
+          我的作品 <span class="tab-badge num" id="worksCountBadge">0</span>
+        </button>
+        <button type="button" class="page-tab" id="navStudio" data-page="studio" role="tab" aria-selected="false">
+          创建与编辑
+        </button>
+        <button type="button" class="page-tab" id="navManage" data-page="manage" role="tab" aria-selected="false">
+          渠道管理
+        </button>
+      </nav>
+    </header>
+
+    <div id="message" class="vf-banner" role="status" hidden></div>
+
+    <section class="works-page" id="pageWorks">
+      <div class="works-toolbar">
+        <div class="bar-group">
+          <input id="worksSearch" class="input" style="min-width:220px" type="search" aria-label="搜索作品" placeholder="搜索提示词或任务号…">
+          <select id="worksModelFilter" class="select" aria-label="按模型筛选">
+            <option value="all">全部模型</option>
+            <option value="midjourney-v8.2">Midjourney v8.2</option>
+            <option value="midjourney-v9">Midjourney v9</option>
+            <option value="midjourney-niji-8">Midjourney Niji 8</option>
+          </select>
+          <select id="worksModeFilter" class="select" aria-label="按模式筛选">
+            <option value="all">全部模式</option>
+            <option value="generate">创建图像</option>
+            <option value="edit">编辑图像</option>
+          </select>
+        </div>
+        <div class="bar-group">
+          <button type="button" class="btn" id="worksReloadBtn">刷新</button>
+          <button type="button" class="btn primary" id="goStudioBtn">+ 创建 / 编辑图像</button>
+        </div>
+      </div>
+
+      <div class="status-row">
+        <div class="bar-group" id="worksStatusChips">
+          <button type="button" class="status-chip active" data-wstate="all">全部 <span class="num" id="wCountAll">0</span></button>
+          <button type="button" class="status-chip" data-wstate="completed">已出图 <span class="num" id="wCountDone">0</span></button>
+          <button type="button" class="status-chip" data-wstate="active">进行中 <span class="num" id="wCountActive">0</span></button>
+          <button type="button" class="status-chip" data-wstate="failed">失败 <span class="num" id="wCountFailed">0</span></button>
+        </div>
+        <span class="num works-scope-hint">仅展示经本 APIMart 渠道产出的 Midjourney 成片</span>
+      </div>
+
+      <div class="works-grid" id="worksGrid" aria-live="polite"></div>
+    </section>
+
+    <section class="studio-workbench studio-page" id="pageStudio" hidden>
+      <aside class="create-rail">
+        <div class="rail-top">
+          <div class="rail-mode-tabs" role="tablist" aria-label="创作模式">
+            <button type="button" class="rail-mode-tab active" id="modeCreateBtn" data-mode="generate">创建图像</button>
+            <button type="button" class="rail-mode-tab" id="modeEditBtn" data-mode="edit">编辑图像</button>
+          </div>
+        </div>
+
+        <div class="rail-scroll">
+          <div class="model-card">
+            <div class="model-banner">
+              <div class="model-badge" id="bannerTitle">Midjourney v8.2 · APIMart</div>
+              <div class="model-desc" id="bannerDesc">按次积分高并发直连，支持 16000 字长提示词、--sref 风格参考与无队列极速成片</div>
+            </div>
+            <div class="model-meta-row">
+              <select id="modelSelect" class="model-select-inline" aria-label="选择模型">
+                <option value="midjourney-v8.2">Midjourney v8.2（默认）</option>
+                <option value="midjourney-v9">Midjourney v9</option>
+                <option value="midjourney-niji-8">Midjourney Niji 8</option>
+              </select>
+              <select id="accountSelect" class="model-select-inline" aria-label="选择计费账号">
+                <option value="">默认启用账号</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="rail-box">
+            <div class="rail-box-head">
+              <span class="rail-box-title" id="refTitle">参考垫图 (0/4 · 可选)</span>
+              <div class="rail-head-actions">
+                <label class="text-action file-label">本地上传<input id="localFileInput" type="file" accept="image/png,image/jpeg,image/webp" multiple hidden></label>
+                <button type="button" class="text-action" id="openHistoryDrawerBtn">从我的作品选入</button>
+                <button type="button" class="text-action" id="clearRefsBtn" hidden>清空</button>
+              </div>
+            </div>
+            <div class="ref-tiles" id="refTiles"></div>
+            <div class="history-drawer" id="historyDrawer" hidden>
+              <div class="history-drawer-tip">点击已有作品缩略图加入参考槽（最多 4 张，直接引用原图零损耗）：</div>
+              <div class="history-drawer-grid" id="historyDrawerGrid"></div>
+            </div>
+          </div>
+
+          <div class="prompt-box">
+            <div class="rail-box-head" style="margin-bottom:5px">
+              <span class="rail-box-title" id="promptTitle">提示词</span>
+              <button type="button" class="text-action" id="clearPromptBtn">清空</button>
+            </div>
+            <textarea id="promptInput" class="prompt-textarea" maxlength="16000" placeholder="描述画面主体、构图、镜头焦段、光影氛围与材质细节（支持粘贴剪贴板参考图）…"></textarea>
+            <div class="prompt-foot">
+              <div class="mention-chips" id="mentionChips"></div>
+              <span class="num" id="promptCount">0 / 16000</span>
+            </div>
+          </div>
+
+          <div class="param-card">
+            <div class="param-pills-row">
+              <button type="button" class="param-pill" id="pillRatio" data-pop="ratio">▭ <span id="ratioLabel">16:9</span></button>
+              <button type="button" class="param-pill" id="pillSpeed" data-pop="speed">⚡ <span id="speedLabel">Fast</span></button>
+              <button type="button" class="param-pill on" id="pillRaw">✦ Raw</button>
+              <button type="button" class="param-pill on" id="pillHd">◈ HD</button>
+              <button type="button" class="param-pill" id="pillThinking" hidden>🧠 Thinking</button>
+              <button type="button" class="param-pill" id="pillAdv" data-pop="adv">⚙ 更多</button>
+            </div>
+
+            <div class="ratio-popover" id="popRatio" hidden>
+              <button type="button" class="ratio-mini" data-ratio="1:1">1:1</button>
+              <button type="button" class="ratio-mini active" data-ratio="16:9">16:9</button>
+              <button type="button" class="ratio-mini" data-ratio="9:16">9:16</button>
+              <button type="button" class="ratio-mini" data-ratio="4:3">4:3</button>
+              <button type="button" class="ratio-mini" data-ratio="3:4">3:4</button>
+              <button type="button" class="ratio-mini" data-ratio="3:2">3:2</button>
+              <button type="button" class="ratio-mini" data-ratio="2:3">2:3</button>
+            </div>
+
+            <div class="speed-popover" id="popSpeed" hidden>
+              <button type="button" class="ratio-mini" data-speed="relax" data-speed-label="Relax" data-cost="$0.041">Relax · $0.041</button>
+              <button type="button" class="ratio-mini active" data-speed="fast" data-speed-label="Fast" data-cost="$0.056">Fast · $0.056</button>
+              <button type="button" class="ratio-mini" data-speed="turbo" data-speed-label="Turbo" data-cost="$0.112">Turbo · $0.112</button>
+            </div>
+
+            <div class="adv-popover" id="popAdv" hidden>
+              <div class="adv-grid-3">
+                <div>
+                  <div class="adv-label">风格化 (--s)</div>
+                  <input id="paramStylize" class="mini-input num" type="number" min="0" max="1000" placeholder="100">
+                </div>
+                <div>
+                  <div class="adv-label">奇异度 (--w)</div>
+                  <input id="paramWeird" class="mini-input num" type="number" min="0" max="3000" placeholder="0">
+                </div>
+                <div>
+                  <div class="adv-label">多样性 (--c)</div>
+                  <input id="paramChaos" class="mini-input num" type="number" min="0" max="100" placeholder="0">
+                </div>
+              </div>
+              <div class="adv-grid-2-1">
+                <div>
+                  <div class="adv-label">风格参考 (--sref)</div>
+                  <input id="paramSref" class="mini-input num" type="text" placeholder="数字风格码、random 或 https://">
+                </div>
+                <div>
+                  <div class="adv-label">权重 (--sw)</div>
+                  <input id="paramSw" class="mini-input num" type="number" min="0" max="1000" placeholder="100">
+                </div>
+              </div>
+              <div class="adv-grid-2">
+                <div>
+                  <div class="adv-label">反向排除 (--no)</div>
+                  <input id="paramNo" class="mini-input" type="text" placeholder="卡通, 文字, 水印">
+                </div>
+                <div>
+                  <div class="adv-label">个性化 (--p)</div>
+                  <input id="paramPersonalize" class="mini-input num" type="text" placeholder="个性化或情绪板代码">
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="rail-footer">
+          <button type="button" class="generate-cta" id="submitBtn">
+            <span id="submitLabel">生成图像</span>
+            <span class="cta-price num" id="ctaPrice">$0.056</span>
+          </button>
+        </div>
+      </aside>
+
+      <div class="studio-stage-pane">
+        <div class="stage-topbar">
+          <div class="stage-title-wrap">
+            <strong class="stage-heading">输出结果</strong>
+            <span class="num stage-meta" id="stageMeta">等待选择或生成作品</span>
+          </div>
+          <div class="bar-group">
+            <button type="button" class="btn" id="continueEditBtn" disabled>✎ 以此结果继续编辑</button>
+            <a id="downloadBtn" class="btn" aria-disabled="true" download="apimart-output.png">↓ 下载原图</a>
+          </div>
+        </div>
+
+        <div class="stage-canvas-box" id="stageCanvasBox">
+          <div id="stagePlaceholder" class="stage-placeholder">
+            <p class="stage-empty-title">在左侧输入提示词即可开始创作</p>
+            <p class="stage-empty-sub">支持 Midjourney v9 / v8.2 / Niji 8，也可以从「我的作品」点击任意成片查看高清大图或继续编辑</p>
+          </div>
+          <img id="singleStageImg" class="stage-single-img" alt="APIMart 生成成片" hidden>
+        </div>
+
+        <div class="session-strip-bar">
+          <div class="filmstrip-wrap">
+            <span class="filmstrip-title">最近生成切换</span>
+            <div class="filmstrip-items" id="filmstrip"></div>
+          </div>
+          <button type="button" class="text-action jump-works-link" id="jumpWorksBtn">前往我的作品查看全部 →</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="manage-page" id="pageManage" hidden>
+      <div class="manage-head-bar" id="manageSubHeader">
+        <div class="sub-tabs" id="manageSubTabs" role="tablist" aria-label="渠道管理子页面">
+          <button type="button" class="sub-tab active" data-msub="accounts">账号与并发</button>
+          <button type="button" class="sub-tab" data-msub="ledger">调用结算日志</button>
+        </div>
+        <button type="button" class="btn primary" id="manageNewAccountBtn" data-new>＋ 新建连接</button>
+      </div>
+      <div id="content" aria-live="polite"></div>
+    </section>
+  </main>
+
+  <dialog id="archive-dialog" aria-labelledby="archive-title">
+    <h2 id="archive-title">删除这个账号？</h2>
+    <p>停止新调用，历史日志和原任务恢复信息仍保留。</p>
+    <div class="actions">
+      <button type="button" data-close>取消</button>
+      <button type="button" id="confirm-archive" class="danger">确认删除</button>
+    </div>
+  </dialog>
+
+  <dialog id="lightbox-dialog" class="lightbox-dialog" aria-label="高清大图预览">
+    <div class="lightbox-inner">
+      <img id="lightboxImg" alt="高清成片预览">
+      <div class="lightbox-bar">
+        <span id="lightboxCaption" class="num"></span>
+        <button type="button" class="btn" id="closeLightboxBtn">关闭预览</button>
+      </div>
+    </div>
+  </dialog>
+
+  <script type="module" src="./dashboard.mjs"></script>
+</body>
+</html>

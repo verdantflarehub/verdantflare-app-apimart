@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 import httpx
 from PIL import Image
 
-from .image import image, MAX_BYTES
+from .image import encode_bounded_media, image, make_webp_thumb, parse_data_url, MAX_BYTES
 from .profile import origin
 from .proxy import ProxyUnavailable
 from .store import Conflict, now
@@ -408,12 +408,55 @@ class Execution:
                 raise httpx.TimeoutException('poll_timeout')
             self.sleep_fn(self.poll_interval)
 
-    def submit(self, organization, caller, operation, task, model, value, account, ceiling):
+    def resolve_source_call_image(self, organization: str, identifier: str) -> dict:
+        row = self.calls.find_call(organization, identifier)
+        with self.calls.store.connect() as db:
+            res = db.execute('SELECT ciphertext FROM channel_results WHERE call_id=?', (row['id'],)).fetchone()
+        if res is None:
+            raise KeyError('result_not_available')
+        obj = json.loads(self.calls.store.cipher.decrypt(res['ciphertext']))
+        raw = base64.b64decode(obj['data'])
+        if len(raw) > 10 * 1024 * 1024:
+            bounded = encode_bounded_media(obj, max_data_url_bytes=2_700_000)
+            parsed = parse_data_url(bounded['data_url'], source=True)
+            return {'mime_type': parsed['mime_type'], 'data': parsed['data']}
+        checked = image({'mime_type': obj['mime_type'], 'data': obj['data']}, source=True)
+        return {'mime_type': checked['mime_type'], 'data': checked['data']}
+
+    def media(self, organization: str, identifier: str, *, kind: str = 'output', idx: int = 0) -> dict:
+        if kind not in {'output', 'input'} or type(idx) is not int or not 0 <= idx < 4:
+            raise ValueError('invalid_request')
+        row = self.calls.find_call(organization, identifier)
+        if kind == 'input':
+            thumbs = json.loads(row.get('input_thumbs_json') or '[]')
+            if not isinstance(thumbs, list) or idx >= len(thumbs):
+                raise KeyError('input_not_found')
+            parsed = parse_data_url(thumbs[idx], source=False)
+            return {
+                'schema_version': 1,
+                'call_id': row['id'],
+                'mime_type': parsed['mime_type'],
+                'width': parsed['width'],
+                'height': parsed['height'],
+                'data_url': thumbs[idx],
+            }
+        with self.calls.store.connect() as db:
+            res = db.execute('SELECT ciphertext FROM channel_results WHERE call_id=?', (row['id'],)).fetchone()
+        if res is None:
+            raise KeyError('result_not_available')
+        obj = json.loads(self.calls.store.cipher.decrypt(res['ciphertext']))
+        bounded = encode_bounded_media(obj)
+        return {'schema_version': 1, 'call_id': row['id'], **bounded}
+
+    def prepare(self, organization, caller, operation, task, model, value, account, ceiling, *,
+                source='mcp', initial_state='acceptance_unknown'):
         is_edit_payload = isinstance(value, dict) and value.get('action') == 'edit'
         model = model or ('midjourney-v8.2' if is_edit_payload else MODEL)
         if model not in self.models or (is_edit_payload and model == 'midjourney-v9'):
             raise ValueError('capability_not_supported')
         value = payload(value)
+        if source == 'studio_ui':
+            self.request(value, model)
         estimated = ESTIMATED_COST_USD.get(value['speed'], ESTIMATED_COST_USD['fast'])
         if ceiling is not None:
             try:
@@ -422,16 +465,22 @@ class Execution:
                 raise ValueError('invalid_amount') from None
             if parsed_ceiling < estimated:
                 raise Conflict('quota_exhausted')
-        row, fresh = self.calls.reserve(organization, caller, operation, task, model, value, account, ceiling, action=value['action'])
-        if not fresh:
-            return self.calls.project(row)
+        row, fresh = self.calls.reserve(
+            organization, caller, operation, task, model, value, account, ceiling,
+            action=value['action'], source=source, initial_state=initial_state,
+        )
+        return row, fresh, value, model
+
+    def execute_reserved(self, organization, row, value, model, *, async_mode=False):
         try:
             base, key = origin(row['api_url']), self.calls.credential(row)
             endpoint, arguments = self.request(value, model)
         except (ValueError, Conflict):
             self.calls.diagnosed(row['id'], 'prepare', 'request_preparation_failed')
-            self.calls.rejected(row['id'])
-            raise
+            self.calls.rejected(row['id'], reason='request_preparation_failed' if async_mode else None)
+            if not async_mode:
+                raise
+            return
         headers = {'Authorization': 'Bearer ' + key, 'Accept': 'application/json'}
         stage, status, request_id = 'transport', None, None
         try:
@@ -445,14 +494,19 @@ class Execution:
                     request_id = None
                 if resp.status_code in {400, 401, 403, 422}:
                     self.calls.diagnosed(row['id'], stage, 'upstream_http_error', status, request_id)
-                    self.calls.rejected(row['id'])
+                    self.calls.rejected(row['id'], reason='upstream_http_error' if async_mode else None)
                 elif resp.is_success:
                     stage = 'decode'
                     body = resp.json()
                     task_id = _extract_task_id(body)
                     if not task_id:
                         self.calls.diagnosed(row['id'], stage, 'missing_task_id', status, request_id)
+                        if async_mode:
+                            self.finish(row['id'], None, reason_code='missing_task_id', error_detail='上游未返回任务号')
                     else:
+                        if async_mode:
+                            self.calls.accepted(row['id'], task_id)
+                            self.calls.observed(row['id'], 'in_progress')
                         stage = 'poll'
                         output = self._poll_and_fetch(client, base, headers, task_id)
                         final_provider_id = task_id
@@ -467,34 +521,60 @@ class Execution:
                         self.finish(row['id'], output, provider_id=final_provider_id)
                 else:
                     self.calls.diagnosed(row['id'], stage, 'upstream_http_error', status, request_id)
+                    if async_mode:
+                        self.finish(row['id'], None, reason_code='upstream_http_error', error_detail=f'HTTP {status}')
         except ProxyUnavailable:
             self.calls.diagnosed(row['id'], 'prepare', 'proxy_unavailable')
-            self.calls.rejected(row['id'])
-            raise Conflict('proxy_unavailable') from None
+            self.calls.rejected(row['id'], reason='proxy_unavailable' if async_mode else None)
+            if not async_mode:
+                raise Conflict('proxy_unavailable') from None
         except UpstreamGenerationFailed as exc:
             self.finish(row['id'], None, reason_code=exc.reason_code, provider_id=exc.provider_id, error_detail=exc.detail)
         except httpx.TimeoutException:
             self.calls.diagnosed(row['id'], stage, 'upstream_timeout', status, request_id)
+            if async_mode:
+                self.finish(row['id'], None, reason_code='upstream_timeout', error_detail='上游生图轮询超时')
         except httpx.HTTPError:
             self.calls.diagnosed(row['id'], stage, 'upstream_transport_error', status, request_id)
+            if async_mode:
+                self.finish(row['id'], None, reason_code='upstream_transport_error', error_detail='上游网络连接异常')
         except (ValueError, TypeError, KeyError, AttributeError, OSError, Image.DecompressionBombError):
             self.calls.diagnosed(row['id'], stage, 'invalid_image_response', status, request_id)
+            if async_mode:
+                self.finish(row['id'], None, reason_code='invalid_image_response', error_detail='上游图像下载或解码失败')
+
+    def submit(self, organization, caller, operation, task, model, value, account, ceiling):
+        row, fresh, norm_value, resolved_model = self.prepare(
+            organization, caller, operation, task, model, value, account, ceiling,
+            source='mcp', initial_state='acceptance_unknown',
+        )
+        if not fresh:
+            return self.calls.project(row)
+        self.execute_reserved(organization, row, norm_value, resolved_model, async_mode=False)
         return self.calls.project(self.calls.get(organization, row['id'], caller))
 
     def finish(self, call_id, output, *, reason_code=None, provider_id=None, error_detail=None):
         timestamp = now()
         error_json = json.dumps({'code': reason_code, 'message': error_detail}, ensure_ascii=False) if error_detail else None
+        thumb = None
+        if output is not None and isinstance(output, dict) and output.get('data'):
+            try:
+                thumb = make_webp_thumb(output['data'], max_edge=360, quality=82)
+            except Exception:
+                thumb = None
         with self.calls.store.connect() as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT state FROM channel_calls WHERE id=?', (call_id,)).fetchone()
-            if row is None or row['state'] != 'acceptance_unknown':
+            if row is None or row['state'] in {'completed', 'failed', 'rejected'}:
                 return
             if output is not None:
                 encrypted = self.calls.store.cipher.encrypt(json.dumps(output).encode())
-                db.execute('INSERT INTO channel_results VALUES (?,?,?)', (call_id, encrypted, timestamp))
-                db.execute("UPDATE channel_calls SET state='completed',accepted=1,provider_request_id=COALESCE(?,provider_request_id),"
+                db.execute('INSERT OR REPLACE INTO channel_results VALUES (?,?,?)', (call_id, encrypted, timestamp))
+                db.execute("UPDATE channel_calls SET state='completed',accepted=1,"
+                           "provider_request_id=COALESCE(?,provider_request_id),"
+                           "thumb_data_url=COALESCE(?,thumb_data_url),"
                            "updated_at=?,finished_at=?,revision=revision+1 WHERE id=?",
-                           (provider_id, timestamp, timestamp, call_id))
+                           (provider_id, thumb, timestamp, timestamp, call_id))
             else:
                 db.execute("UPDATE channel_calls SET state='failed',accepted=1,provider_request_id=COALESCE(?,provider_request_id),"
                            "reason_code=?,error_json=?,updated_at=?,finished_at=?,revision=revision+1 WHERE id=?",

@@ -2,7 +2,9 @@ import base64
 import io
 import json
 import os
+import re
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -10,6 +12,8 @@ import httpx
 from PIL import Image
 from starlette.testclient import TestClient
 
+from apimart_channel import __version__
+from apimart_channel.dashboard import DashboardAssets, build as build_dashboard
 from apimart_channel.server import APIMart, create_app, create_execution
 from apimart_channel.store import Store
 
@@ -117,9 +121,11 @@ class APIMartChannelTests(unittest.TestCase):
         return acc_id
 
     def test_health_and_capabilities(self):
+        self.assertEqual(__version__, '0.1.9')
         h = self.mgmt.get('/health')
         self.assertEqual(h.status_code, 200)
         self.assertEqual(h.json()['service'], 'apimart-channel')
+        self.assertEqual(h.json()['version'], '0.1.9')
 
         caps = self.exec.get('/v1/capabilities', headers={
             'Authorization': f'Bearer {self.exec_token}',
@@ -129,6 +135,7 @@ class APIMartChannelTests(unittest.TestCase):
         body = caps.json()
         self.assertEqual(body['channel_id'], 'apimart')
         self.assertEqual(body['channel_name'], 'APIMart')
+        self.assertEqual(body['version'], '0.1.9')
         models = {item['model_id'] for item in body['capabilities']}
         self.assertEqual(models, {'midjourney-v9', 'midjourney-v8.2', 'midjourney-niji-8'})
         v9_caps = [item for item in body['capabilities'] if item['model_id'] == 'midjourney-v9']
@@ -451,6 +458,237 @@ class APIMartChannelTests(unittest.TestCase):
                 'payload': {'prompt': 'test scene', 'thinking': True},
             })
             self.assertEqual(bad_think.status_code, 400)
+
+    def test_mcp_metadata_thumbnails_and_lazy_backfill(self):
+        self._create_default_account()
+        b64_ref = base64.b64encode(_png_bytes((40, 120, 200))).decode('ascii')
+        self.poll_count = 0
+        res = self.exec.post('/v1/calls', headers=self.exec_headers, json={
+            'idempotency_key': 'idem-meta-1',
+            'task_id': 'task-meta-1',
+            'capability': 'image',
+            'model_id': 'midjourney-v8.2',
+            'budget_limit': '0.20',
+            'payload': {
+                'action': 'edit',
+                'prompt': 'cinematic rainy alley reflection',
+                'aspect_ratio': '16:9',
+                'speed': 'fast',
+                'raw': True,
+                'hd': True,
+                'stylize': 180,
+                'sref': 'https://cdn.example.com/style.png?secret_token=abc123',
+                'images': [{'mime_type': 'image/png', 'data': b64_ref}],
+            },
+        })
+        self.assertEqual(res.status_code, 200, res.text)
+        call_id = res.json()['call_id']
+
+        searched = self.mgmt.post('/v1/calls/search', headers=self.mgmt_headers, json={
+            'model_id': 'midjourney-v8.2',
+            'operation': 'edit',
+            'source': 'mcp',
+            'search': 'rainy alley',
+        })
+        self.assertEqual(searched.status_code, 200, searched.text)
+        items = searched.json()['items']
+        self.assertEqual(len(items), 1)
+        item = items[0]
+        self.assertEqual(item['call_id'], call_id)
+        self.assertEqual(item['prompt'], 'cinematic rainy alley reflection')
+        self.assertEqual(item['source'], 'mcp')
+        self.assertEqual(item['params']['aspect_ratio'], '16:9')
+        self.assertEqual(item['params']['stylize'], 180)
+        self.assertTrue(item['params']['raw'])
+        self.assertTrue(item['params']['hd'])
+        # Query tokens on external sref URLs must never be persisted in params_json
+        self.assertEqual(item['params']['sref'], 'https://cdn.example.com/style.png')
+        self.assertNotIn('secret_token', json.dumps(item))
+        self.assertTrue(item['thumb_data_url'].startswith('data:image/webp;base64,'))
+        self.assertEqual(len(item['input_thumbs']), 1)
+        self.assertTrue(item['input_thumbs'][0].startswith('data:image/webp;base64,'))
+
+        # Simulate legacy completed record without thumb_data_url and verify lazy backfill
+        with self.service.calls.store.connect() as db:
+            db.execute('UPDATE channel_calls SET thumb_data_url=NULL WHERE id=?', (call_id,))
+            row_before = db.execute('SELECT thumb_data_url FROM channel_calls WHERE id=?', (call_id,)).fetchone()
+            self.assertIsNone(row_before['thumb_data_url'])
+
+        backfilled = self.mgmt.post('/v1/calls/search', headers=self.mgmt_headers, json={'limit': 20})
+        self.assertEqual(backfilled.status_code, 200, backfilled.text)
+        bf_item = next(x for x in backfilled.json()['items'] if x['call_id'] == call_id)
+        self.assertTrue(bf_item['thumb_data_url'].startswith('data:image/webp;base64,'))
+        with self.service.calls.store.connect() as db:
+            row_after = db.execute('SELECT thumb_data_url FROM channel_calls WHERE id=?', (call_id,)).fetchone()
+            self.assertEqual(row_after['thumb_data_url'], bf_item['thumb_data_url'])
+
+    def test_studio_inputs_async_submit_guardrails_and_bounded_media(self):
+        self._create_default_account()
+
+        # 1. Stage local reference input via POST /v1/calls/inputs
+        bad_inp = self.mgmt.post('/v1/calls/inputs', headers=self.mgmt_headers, json={'data_url': 'not-an-image'})
+        self.assertEqual(bad_inp.status_code, 400)
+        self.assertTrue(re.fullmatch(r'[A-Z][A-Z0-9_]{0,63}', bad_inp.json()['code']))
+
+        ref_data_url = 'data:image/png;base64,' + base64.b64encode(_png_bytes((66, 99, 144))).decode('ascii')
+        staged = self.mgmt.post('/v1/calls/inputs', headers=self.mgmt_headers, json={'data_url': ref_data_url})
+        self.assertEqual(staged.status_code, 200, staged.text)
+        input_id = staged.json()['input_id']
+        self.assertTrue(staged.json()['thumb_data_url'].startswith('data:image/webp;base64,'))
+
+        # 2. Guardrails on POST /v1/calls/submit: edit mode rejects midjourney-v9, v8.2 rejects thinking
+        bad_v9_edit = self.mgmt.post('/v1/calls/submit', headers=self.mgmt_headers, json={
+            'operation_id': 'ui-op-bad-v9-edit',
+            'model_id': 'midjourney-v9',
+            'action': 'edit',
+            'prompt': 'relight scene',
+            'inputs': [{'input_id': input_id}],
+        })
+        self.assertEqual(bad_v9_edit.status_code, 400, bad_v9_edit.text)
+        self.assertEqual(bad_v9_edit.json()['code'], 'CAPABILITY_NOT_SUPPORTED')
+
+        bad_v82_think = self.mgmt.post('/v1/calls/submit', headers=self.mgmt_headers, json={
+            'operation_id': 'ui-op-bad-think',
+            'model_id': 'midjourney-v8.2',
+            'action': 'generate',
+            'prompt': 'clockwork tower',
+            'params': {'thinking': True},
+        })
+        self.assertEqual(bad_v82_think.status_code, 400, bad_v82_think.text)
+        self.assertEqual(bad_v82_think.json()['code'], 'UNSUPPORTED_PARAMETER')
+
+        # 3. Async submit returns 202 queued and finishes in background
+        self.poll_count = 0
+        sub = self.mgmt.post('/v1/calls/submit', headers=self.mgmt_headers, json={
+            'operation_id': 'ui-op-edit-1',
+            'model_id': 'midjourney-v8.2',
+            'action': 'edit',
+            'prompt': 'cinematic teal and orange night grading on @底图',
+            'params': {'aspect_ratio': '16:9', 'speed': 'fast', 'raw': True, 'hd': True, 'stylize': 120},
+            'inputs': [{'input_id': input_id}],
+        })
+        self.assertEqual(sub.status_code, 202, sub.text)
+        sub_body = sub.json()
+        call_id = sub_body['call_id']
+        task_id = sub_body['task_id']
+        self.assertIn(sub_body['state'], {'queued', 'in_progress', 'completed'})
+
+        # Poll /v1/calls/search until background worker completes
+        completed_item = None
+        for _ in range(80):
+            s = self.mgmt.post('/v1/calls/search', headers=self.mgmt_headers, json={'source': 'studio_ui'})
+            self.assertEqual(s.status_code, 200, s.text)
+            found = [x for x in s.json()['items'] if x['call_id'] == call_id]
+            if found and found[0]['state'] == 'completed':
+                completed_item = found[0]
+                break
+            time.sleep(0.02)
+        self.assertIsNotNone(completed_item, 'Async studio_ui submit did not complete in time')
+        self.assertEqual(completed_item['source'], 'studio_ui')
+        self.assertEqual(completed_item['operation'], 'edit')
+        self.assertTrue(completed_item['thumb_data_url'].startswith('data:image/webp;base64,'))
+        self.assertEqual(len(completed_item['input_thumbs']), 1)
+
+        # 4. Chain a second edit referencing source_call_id directly
+        self.poll_count = 0
+        sub2 = self.mgmt.post('/v1/calls/submit', headers=self.mgmt_headers, json={
+            'operation_id': 'ui-op-edit-chain-2',
+            'model_id': 'midjourney-niji-8',
+            'action': 'edit',
+            'prompt': 'turn into anime cel shading',
+            'params': {'aspect_ratio': '2:3', 'speed': 'relax'},
+            'inputs': [{'source_call_id': call_id}],
+        })
+        self.assertEqual(sub2.status_code, 202, sub2.text)
+        call_id_2 = sub2.json()['call_id']
+        done2 = False
+        for _ in range(80):
+            s2 = self.mgmt.post('/v1/calls/search', headers=self.mgmt_headers, json={'source': 'studio_ui'})
+            found2 = [x for x in s2.json()['items'] if x['call_id'] == call_id_2]
+            if found2 and found2[0]['state'] == 'completed':
+                done2 = True
+                break
+            time.sleep(0.02)
+        self.assertTrue(done2)
+
+        # 5. Media read for normal output and input preview (by call_id and task_id)
+        media_out = self.mgmt.post('/v1/calls/media', headers=self.mgmt_headers, json={
+            'call_id': task_id,
+            'kind': 'output',
+        })
+        self.assertEqual(media_out.status_code, 200, media_out.text)
+        self.assertEqual(media_out.json()['call_id'], call_id)
+        self.assertTrue(media_out.json()['data_url'].startswith('data:image/png;base64,'))
+
+        media_in = self.mgmt.post('/v1/calls/media', headers=self.mgmt_headers, json={
+            'call_id': call_id,
+            'kind': 'input',
+            'idx': 0,
+        })
+        self.assertEqual(media_in.status_code, 200, media_in.text)
+        self.assertTrue(media_in.json()['data_url'].startswith('data:image/webp;base64,'))
+
+        # 6. Oversized output image (> 2.7 MB base64) is automatically bounded < 3.6 MiB JSON
+        noisy = Image.frombytes('RGB', (1600, 1600), os.urandom(1600 * 1600 * 3))
+        big_buf = io.BytesIO()
+        noisy.save(big_buf, format='PNG', compress_level=0)
+        big_raw = big_buf.getvalue()
+        big_b64 = base64.b64encode(big_raw).decode('ascii')
+        self.assertGreater(len(big_b64), 2_800_000)
+        big_payload = {'mime_type': 'image/png', 'data': big_b64, 'width': 1600, 'height': 1600}
+        encrypted_big = self.service.calls.store.cipher.encrypt(json.dumps(big_payload).encode('utf-8'))
+        with self.service.calls.store.connect() as db:
+            db.execute('UPDATE channel_results SET ciphertext=? WHERE call_id=?', (encrypted_big, call_id))
+
+        bounded_resp = self.mgmt.post('/v1/calls/media', headers=self.mgmt_headers, json={
+            'call_id': call_id,
+            'kind': 'output',
+        })
+        self.assertEqual(bounded_resp.status_code, 200, bounded_resp.text)
+        self.assertLess(len(bounded_resp.content), 3_600_000)
+        bounded_body = bounded_resp.json()
+        self.assertEqual(bounded_body['mime_type'], 'image/webp')
+        self.assertTrue(bounded_body['data_url'].startswith('data:image/webp;base64,'))
+        self.assertLessEqual(len(bounded_body['data_url']), 2_700_000)
+
+    def test_dashboard_assets_build_and_internal_endpoints(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        source_dir = repo_root / 'dashboard'
+        out_dir = Path(self._tmp.name) / 'built-dashboard'
+        decl = build_dashboard(source_dir, out_dir, __version__)
+        self.assertEqual(decl['appId'], 'apimart')
+        self.assertEqual(decl['appVersion'], '0.1.9')
+        assets = DashboardAssets(out_dir, version='0.1.9')
+        self.assertIn('index.html', assets.files)
+
+        old_env = os.environ.get('APIMART_DASHBOARD_DIR')
+        os.environ['APIMART_DASHBOARD_DIR'] = str(out_dir)
+        try:
+            client = TestClient(create_app(self.service, self.mgmt_token))
+            auth_only = {'Authorization': f'Bearer {self.mgmt_token}'}
+            d_resp = client.get('/internal/dashboard-declaration', headers=auth_only)
+            self.assertEqual(d_resp.status_code, 200, d_resp.text)
+            self.assertEqual(d_resp.json()['appVersion'], '0.1.9')
+
+            i_resp = client.get('/internal/dashboard-index', headers=auth_only)
+            self.assertEqual(i_resp.status_code, 200, i_resp.text)
+            files_map = i_resp.json()['files']
+            self.assertIn('index.html', files_map)
+
+            html_resp = client.get('/internal/dashboard/index.html', headers=auth_only)
+            self.assertEqual(html_resp.status_code, 200)
+            html_text = html_resp.content.decode('utf-8')
+            self.assertIn('我的作品', html_text)
+            self.assertIn('创建与编辑', html_text)
+            self.assertIn('渠道管理', html_text)
+            for asset_path in files_map:
+                a_resp = client.get(f'/internal/dashboard/{asset_path}', headers=auth_only)
+                self.assertEqual(a_resp.status_code, 200)
+        finally:
+            if old_env is None:
+                os.environ.pop('APIMART_DASHBOARD_DIR', None)
+            else:
+                os.environ['APIMART_DASHBOARD_DIR'] = old_env
 
 
 if __name__ == '__main__':
