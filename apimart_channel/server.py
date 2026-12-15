@@ -24,6 +24,7 @@ from .store import Store, Conflict
 from .calls import Calls
 from .execution import Execution
 from .image import parse_data_url
+from .image_mcp import ImageMCPClient, ImageMCPError, extract_identity_headers
 from .dashboard import DashboardAssets
 from .ownership import execution_owner
 from .discovery_lifecycle import configured_publisher, PublicationLifetime, serve_owned_servers
@@ -74,13 +75,20 @@ async def body(request, limit=32768):
 
 
 class APIMart:
-    def __init__(self, store, client=None, *, network=None, sleep_fn=None):
+    def __init__(self, store, client=None, *, network=None, sleep_fn=None,
+                 image_mcp_url=None, image_mcp_token=None, image_mcp_client=None):
         self.accepting = True
         self.accounts = Accounts(store)
         self.calls = Calls(store)
         self.client = client or httpx.Client(follow_redirects=False, timeout=15, trust_env=False)
         self.network = network
         self.execution = Execution(self.calls, self.client, transport=self.transport, sleep_fn=sleep_fn)
+        self.image_mcp = ImageMCPClient(
+            self.calls,
+            url=image_mcp_url,
+            token=image_mcp_token,
+            client=image_mcp_client,
+        )
         self.bg_executor = ThreadPoolExecutor(max_workers=24, thread_name_prefix='apimart-studio')
         self.bg_tasks: set[asyncio.Task] = set()
 
@@ -88,7 +96,7 @@ class APIMart:
         if not self.accepting:
             raise APIError('channel_unavailable', 503)
         allowed_top = {
-            'operation_id', 'account_id', 'model_id', 'action',
+            'operation_id', 'project_id', 'account_id', 'model_id', 'action', 'mode',
             'prompt', 'params', 'inputs', 'budget_limit',
         }
         if not isinstance(raw, dict) or set(raw) - allowed_top:
@@ -106,7 +114,7 @@ class APIMart:
                 account_id = str(uuid.UUID(str(raw_account)))
             except (ValueError, TypeError):
                 raise APIError('invalid_account_request', 400) from None
-        action = raw.get('action', 'generate')
+        action = raw.get('action') if raw.get('action') is not None else raw.get('mode', 'generate')
         if action not in {'generate', 'edit'}:
             raise APIError('unsupported_parameter', 400)
         model_id = raw.get('model_id') or 'midjourney-v8.2'
@@ -121,14 +129,18 @@ class APIMart:
             raise APIError('invalid_references', 400)
         resolved_images = []
         for item in inputs:
-            if not isinstance(item, dict) or len(item) != 1:
+            if not isinstance(item, dict):
                 raise APIError('invalid_references', 400)
-            if 'input_id' in item:
+            if set(item) == {'input_id'}:
                 parsed = self.calls.resolve_staged_input(organization, item['input_id'])
                 resolved_images.append({'mime_type': parsed['mime_type'], 'data': parsed['data']})
-            elif 'source_call_id' in item:
-                resolved_images.append(self.execution.resolve_source_call_image(organization, item['source_call_id']))
-            elif 'data_url' in item:
+            elif ('source_call_id' in item or 'artifact_id' in item) and set(item) <= {'source_call_id', 'artifact_id', 'output_idx'}:
+                ref_ident = item.get('source_call_id') or item.get('artifact_id')
+                out_idx = item.get('output_idx', 0)
+                if type(out_idx) is not int or not 0 <= out_idx < 4:
+                    raise APIError('invalid_references', 400)
+                resolved_images.append(self.execution.resolve_source_call_image(organization, ref_ident, output_idx=out_idx))
+            elif set(item) == {'data_url'}:
                 parsed = parse_data_url(item['data_url'], source=True)
                 resolved_images.append({'mime_type': parsed['mime_type'], 'data': parsed['data']})
             else:
@@ -137,7 +149,7 @@ class APIMart:
         if not isinstance(params, dict):
             raise APIError('invalid_payload', 400)
         allowed_params = {
-            'aspect_ratio', 'speed', 'raw', 'hd', 'thinking',
+            'project_id', 'aspect_ratio', 'speed', 'raw', 'hd', 'thinking',
             'stylize', 'weird', 'chaos', 'seed', 'sref', 'sw',
             'negative_prompt', 'personalize', 'budget_limit',
             'upscale', 'upscale_index',
@@ -158,7 +170,7 @@ class APIMart:
         }
         int_fields = {'stylize', 'weird', 'chaos', 'seed', 'sw', 'upscale_index'}
         for key, val in params.items():
-            if key == 'budget_limit' or val is None or val == '':
+            if key in {'budget_limit', 'project_id'} or val is None or val == '':
                 continue
             if key == 'sw' and not params.get('sref') and '--sref' not in str(raw.get('prompt') or ''):
                 continue
@@ -336,7 +348,7 @@ def create_app(service=None, token=None):
                 allowed_filters = {
                     'account_id', 'state', 'search', 'limit', 'offset',
                     'media', 'created_from', 'created_before',
-                    'model_id', 'operation', 'source', 'exclude_hidden',
+                    'model_id', 'operation', 'source', 'exclude_hidden', 'ssot_works',
                 }
                 if set(query) - allowed_filters:
                     raise ValueError('invalid_filter')
@@ -346,7 +358,7 @@ def create_app(service=None, token=None):
                             query[key] = int(value)
                         if type(query[key]) is not int:
                             raise ValueError('invalid_pagination')
-                    elif key == 'exclude_hidden':
+                    elif key in {'exclude_hidden', 'ssot_works'}:
                         if request.method == 'GET' and isinstance(value, str):
                             low_val = value.strip().lower()
                             if low_val in {'true', '1'}:
@@ -361,11 +373,29 @@ def create_app(service=None, token=None):
                         raise ValueError('invalid_filter')
                 if 'account_id' in query:
                     query['account'] = query.pop('account_id')
+                is_ssot_works = bool(query.get('exclude_hidden') or query.get('ssot_works'))
+                query.pop('ssot_works', None)
+                if is_ssot_works and service.image_mcp.enabled:
+                    fwd = extract_identity_headers(request.headers)
+                    return response(await run_in_threadpool(service.image_mcp.search_works, org, fwd, **query))
                 return response(await run_in_threadpool(service.calls.list, org, **query))
             if path == '/v1/calls/inputs':
-                value = await body(request, limit=1048576)
-                if set(value) != {'data_url'} or not isinstance(value.get('data_url'), str):
+                value = await body(request, limit=4 * 1024 * 1024)
+                if (set(value) - {'data_url', 'filename', 'project_id'}
+                        or not isinstance(value.get('data_url'), str)
+                        or (value.get('filename') is not None and not isinstance(value.get('filename'), str))
+                        or (value.get('project_id') is not None and not isinstance(value.get('project_id'), str))):
                     raise APIError('invalid_image', 400)
+                if service.image_mcp.enabled:
+                    fwd = extract_identity_headers(request.headers)
+                    uploaded = await run_in_threadpool(
+                        service.image_mcp.upload_input,
+                        fwd,
+                        data_url=value['data_url'],
+                        filename=value.get('filename'),
+                        project_id=value.get('project_id'),
+                    )
+                    return response(uploaded)
                 try:
                     staged = await run_in_threadpool(service.calls.stage_input, org, value['data_url'])
                 except ValueError as err:
@@ -374,13 +404,39 @@ def create_app(service=None, token=None):
                 return response(staged)
             if path == '/v1/calls/media':
                 value = await body(request)
-                if set(value) - {'call_id', 'kind', 'idx'} or not isinstance(value.get('call_id'), str):
+                if set(value) - {'artifact_id', 'call_id', 'task_id', 'kind', 'idx', 'index', 'thumb'}:
+                    raise APIError('invalid_request', 400)
+                raw_aid = value.get('artifact_id')
+                raw_cid = value.get('call_id')
+                raw_tid = value.get('task_id')
+                if ((raw_aid is not None and not isinstance(raw_aid, str))
+                        or (raw_cid is not None and not isinstance(raw_cid, str))
+                        or (raw_tid is not None and not isinstance(raw_tid, str))):
+                    raise APIError('invalid_request', 400)
+                aid = (raw_aid or '').strip()
+                tid = (raw_tid or raw_cid or '').strip()
+                if not aid and not tid:
                     raise APIError('invalid_request', 400)
                 kind = value.get('kind', 'output')
-                idx = value.get('idx', 0)
+                idx = value.get('index', value.get('idx', 0))
+                thumb = value.get('thumb', False)
+                if type(thumb) is not bool:
+                    raise APIError('invalid_request', 400)
+                if service.image_mcp.enabled:
+                    fwd = extract_identity_headers(request.headers)
+                    media_doc = await run_in_threadpool(
+                        service.image_mcp.fetch_media,
+                        fwd,
+                        artifact_id=aid or None,
+                        task_id=tid or None,
+                        kind=kind,
+                        index=idx,
+                        thumb=thumb,
+                    )
+                    return response(media_doc)
                 try:
                     media_doc = await run_in_threadpool(
-                        service.execution.media, org, value['call_id'], kind=kind, idx=idx,
+                        service.execution.media, org, raw_cid or tid or aid, kind=kind, idx=idx, thumb=thumb,
                     )
                 except KeyError as err:
                     code = str(err.args[0]) if err.args and re.fullmatch(r'[a-z][a-z0-9_]{0,63}', str(err.args[0])) else 'call_not_found'
@@ -395,10 +451,26 @@ def create_app(service=None, token=None):
                 except (ValueError, TypeError):
                     raise APIError('invalid_cleanup_request', 400) from None
                 items = service.validate_cleanup_items(value)
+                if service.image_mcp.enabled:
+                    fwd = extract_identity_headers(request.headers)
+                    cleaned = await run_in_threadpool(service.image_mcp.cleanup_works, fwd, items)
+                    return response(cleaned)
                 cleaned = await run_in_threadpool(service.execution.cleanup_calls, org, items)
                 return response(cleaned)
             if path == '/v1/calls/submit':
-                value = await body(request, limit=1048576)
+                value = await body(request, limit=4 * 1024 * 1024)
+                if service.image_mcp.enabled:
+                    if not service.accepting:
+                        raise APIError('channel_unavailable', 503)
+                    fwd = extract_identity_headers(request.headers)
+                    sub_doc, sub_status = await run_in_threadpool(
+                        service.image_mcp.submit_work,
+                        fwd,
+                        value,
+                        header_idem=request.headers.get('idempotency-key', ''),
+                        allowed_models=service.execution.models,
+                    )
+                    return response(sub_doc, sub_status)
                 try:
                     row, fresh, norm_value, resolved_model = await run_in_threadpool(
                         service.prepare_studio_submit, org, actor, value,
@@ -501,6 +573,8 @@ def create_app(service=None, token=None):
             return response(accounts.patch(org, actor, account_id, revision, value, archive=request.method == 'DELETE'))
         except ProxyUnavailable:
             return response({'error': 'proxy_unavailable'}, 503)
+        except ImageMCPError as error:
+            return response({'error': error.code}, error.status)
         except APIError as error:
             return response({'error': error.code}, error.status)
         except Conflict as error:
@@ -638,6 +712,7 @@ async def main():
                     await lifetime.finish(publication_task)
             finally:
                 service.client.close()
+                service.image_mcp.close()
                 if network:
                     network.close()
 

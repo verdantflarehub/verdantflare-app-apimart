@@ -1,10 +1,14 @@
 import base64
 from datetime import datetime, timedelta, UTC
+from email.parser import BytesParser
+from email.policy import default as default_email_policy
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
 import re
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -139,11 +143,11 @@ class APIMartChannelTests(unittest.TestCase):
         return acc_id
 
     def test_health_and_capabilities(self):
-        self.assertEqual(__version__, '0.1.11')
+        self.assertEqual(__version__, '0.1.12')
         h = self.mgmt.get('/health')
         self.assertEqual(h.status_code, 200)
         self.assertEqual(h.json()['service'], 'apimart-channel')
-        self.assertEqual(h.json()['version'], '0.1.11')
+        self.assertEqual(h.json()['version'], '0.1.12')
 
         caps = self.exec.get('/v1/capabilities', headers={
             'Authorization': f'Bearer {self.exec_token}',
@@ -153,7 +157,7 @@ class APIMartChannelTests(unittest.TestCase):
         body = caps.json()
         self.assertEqual(body['channel_id'], 'apimart')
         self.assertEqual(body['channel_name'], 'APIMart')
-        self.assertEqual(body['version'], '0.1.11')
+        self.assertEqual(body['version'], '0.1.12')
         models = {item['model_id'] for item in body['capabilities']}
         self.assertEqual(models, {'midjourney-v9', 'midjourney-v8.2', 'midjourney-niji-8'})
         v9_caps = [item for item in body['capabilities'] if item['model_id'] == 'midjourney-v9']
@@ -874,8 +878,8 @@ class APIMartChannelTests(unittest.TestCase):
         out_dir = Path(self._tmp.name) / 'built-dashboard'
         decl = build_dashboard(source_dir, out_dir, __version__)
         self.assertEqual(decl['appId'], 'apimart')
-        self.assertEqual(decl['appVersion'], '0.1.11')
-        assets = DashboardAssets(out_dir, version='0.1.11')
+        self.assertEqual(decl['appVersion'], '0.1.12')
+        assets = DashboardAssets(out_dir, version='0.1.12')
         self.assertIn('index.html', assets.files)
 
         old_env = os.environ.get('APIMART_DASHBOARD_DIR')
@@ -885,7 +889,7 @@ class APIMartChannelTests(unittest.TestCase):
             auth_only = {'Authorization': f'Bearer {self.mgmt_token}'}
             d_resp = client.get('/internal/dashboard-declaration', headers=auth_only)
             self.assertEqual(d_resp.status_code, 200, d_resp.text)
-            self.assertEqual(d_resp.json()['appVersion'], '0.1.11')
+            self.assertEqual(d_resp.json()['appVersion'], '0.1.12')
 
             i_resp = client.get('/internal/dashboard-index', headers=auth_only)
             self.assertEqual(i_resp.status_code, 200, i_resp.text)
@@ -900,6 +904,9 @@ class APIMartChannelTests(unittest.TestCase):
             self.assertIn('渠道管理', html_text)
             self.assertIn('cleanup-dialog', html_text)
             self.assertIn('清理任务', html_text)
+            self.assertIn('id="popMore"', html_text)
+            self.assertIn('id="projectIdInput"', html_text)
+            self.assertIn('所属项目', html_text)
             for asset_path in files_map:
                 a_resp = client.get(f'/internal/dashboard/{asset_path}', headers=auth_only)
                 self.assertEqual(a_resp.status_code, 200)
@@ -908,6 +915,565 @@ class APIMartChannelTests(unittest.TestCase):
                 os.environ.pop('APIMART_DASHBOARD_DIR', None)
             else:
                 os.environ['APIMART_DASHBOARD_DIR'] = old_env
+
+    def test_image_mcp_ssot_prompt_recovery_media_cleanup_upload_submit_and_ledger_isolation(self):
+        acc_id = self._create_default_account()
+
+        # Seed local SQLite calls simulating pre-v0.1.9 historical billing records (NULL prompt!)
+        row_hist, _ = self.service.calls.reserve(
+            self.org, 'image-mcp', 'op-hist-001', 'imgtask-hist001',
+            'midjourney-v8.2', {'prompt': 'placeholder', 'speed': 'fast'}, acc_id, '0.20',
+            source='mcp', initial_state='acceptance_unknown',
+        )
+        row_ledger_only, _ = self.service.calls.reserve(
+            self.org, 'image-mcp', 'op-ledger-only', 'imgtask-ledger999',
+            'midjourney-v9', {'prompt': 'local billing row', 'speed': 'turbo'}, acc_id, '0.20',
+            source='mcp', initial_state='acceptance_unknown',
+        )
+        with self.service.calls.store.connect() as db:
+            db.execute(
+                "UPDATE channel_calls SET state='completed', accepted=1, prompt=NULL, "
+                "budget_amount='0.056', settlement_amount='0.056', settlement_source='provider' "
+                "WHERE id=?",
+                (row_hist['id'],),
+            )
+            db.execute(
+                "UPDATE channel_calls SET state='completed', accepted=1, "
+                "budget_amount='0.112', settlement_amount='0.112', settlement_source='provider' "
+                "WHERE id=?",
+                (row_ledger_only['id'],),
+            )
+
+        thumb_buf = io.BytesIO()
+        Image.new('RGB', (32, 20), color=(20, 160, 110)).save(thumb_buf, format='WEBP', quality=82)
+        thumb_webp_bytes = thumb_buf.getvalue()
+        full_png_bytes = _png_bytes((15, 88, 175))
+
+        noisy_big = Image.frombytes('RGB', (1650, 1650), os.urandom(1650 * 1650 * 3))
+        big_buf = io.BytesIO()
+        noisy_big.save(big_buf, format='PNG', compress_level=0)
+        oversized_png_bytes = big_buf.getvalue()
+        self.assertGreater(len(oversized_png_bytes), 2_850_000)
+
+        imcp_token = 'imcp-secret-bearer-token-9876543210'
+        state = {
+            'requests': [],
+            'uploads': [],
+            'created_tasks': [],
+            'cleanup_calls': [],
+            'apimart_empty': False,
+            'tasks': {
+                'imgtask-hist001': {
+                    'task_id': 'imgtask-hist001',
+                    'project_id': 'proj-drama-001',
+                    'idempotency_key': 'idem-hist-001',
+                    'engine': 'apimart',
+                    'status': 'completed',
+                    'model': 'midjourney-v8.2',
+                    'artifact_id': 'art_out_hist001',
+                    'prompt_preview': 'short preview...',
+                    'created_at': '2026-12-14T10:00:00+00:00',
+                    'updated_at': '2026-12-14T10:00:28+00:00',
+                    'duration_seconds': 28.4,
+                    'request_params': {
+                        'action': 'edit',
+                        'prompt': '恢复自 Image MCP 的完整电影级长提示词：雨夜霓虹巷道中的赛博武士，35mm 变形宽银幕镜头',
+                        'model': 'midjourney-v8.2',
+                        'aspect_ratio': '16:9',
+                        'speed': 'fast',
+                        'stylize': 250,
+                        'chaos': 10,
+                        'weird': 50,
+                        'seed': 12345,
+                        'negative_prompt': 'watermark, text',
+                        'sref': 'https://cdn.example.com/ref.png?sig=secret999',
+                        'sw': 180,
+                        'personalize': 'p_code_01',
+                        'raw': True,
+                        'hd': True,
+                        'thinking': False,
+                        'source_artifact_id': 'art_src_base01',
+                        'reference_artifact_ids': ['art_ref_extra02'],
+                    },
+                    'outputs': [{'artifact_id': 'art_out_hist001', 'output_index': 0}],
+                },
+                'imgtask-review002': {
+                    'task_id': 'imgtask-review002',
+                    'project_id': 'proj-drama-001',
+                    'idempotency_key': 'idem-rev-002',
+                    'engine': 'apimart',
+                    'status': 'running',
+                    'phase': 'submission_unknown',
+                    'model': 'midjourney-v9',
+                    'artifact_id': None,
+                    'created_at': '2026-12-14T11:00:00+00:00',
+                    'updated_at': '2026-12-14T11:35:00+00:00',
+                    'request_params': {
+                        'action': 'generate',
+                        'prompt': '蒸汽朋克钟楼剖面工程图',
+                        'aspect_ratio': '3:2',
+                        'thinking': True,
+                    },
+                },
+                'imgtask-fail003': {
+                    'task_id': 'imgtask-fail003',
+                    'project_id': 'proj-drama-001',
+                    'idempotency_key': 'ui-fail-003',
+                    'engine': 'apimart',
+                    'status': 'failed',
+                    'error': 'image_safety',
+                    'model': 'midjourney-niji-8',
+                    'artifact_id': None,
+                    'created_at': '2026-12-14T12:00:00+00:00',
+                    'updated_at': '2026-12-14T12:00:10+00:00',
+                    'request_params': {
+                        'action': 'generate',
+                        'prompt': 'failed test prompt',
+                        'aspect_ratio': '1:1',
+                        'speed': 'relax',
+                    },
+                },
+            },
+            'artifacts': {
+                'art_out_hist001': {'media_type': 'image/png', 'bytes': full_png_bytes, 'chunks': 2},
+                'art_src_base01': {'media_type': 'image/png', 'bytes': _png_bytes((90, 20, 40)), 'chunks': 1},
+                'art_ref_extra02': {'media_type': 'image/png', 'bytes': _png_bytes((40, 90, 20)), 'chunks': 1},
+                'art_oversized': {'media_type': 'image/png', 'bytes': oversized_png_bytes, 'chunks': 2},
+            },
+        }
+
+        class MockImageMCPHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def _send_json(self, code: int, payload: dict):
+                raw = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+                self.send_response(code)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def _check_auth(self) -> bool:
+                state['requests'].append({
+                    'method': self.command,
+                    'path': self.path,
+                    'headers': {k.lower(): v for k, v in self.headers.items()},
+                })
+                if self.headers.get('Authorization') != f'Bearer {imcp_token}':
+                    self._send_json(401, {'code': 'UNAUTHORIZED', 'error': 'unauthorized'})
+                    return False
+                return True
+
+            def do_GET(self):
+                if not self._check_auth():
+                    return
+                if self.path.startswith('/api/tasks/'):
+                    tid = self.path.split('/api/tasks/', 1)[1]
+                    t = state['tasks'].get(tid)
+                    if not t:
+                        self._send_json(404, {'code': 'NOT_FOUND', 'error': 'not_found'})
+                        return
+                    self._send_json(200, t)
+                    return
+                m_thumb = re.fullmatch(r'/api/artifacts/([^/]+)/thumbnail/320', self.path)
+                if m_thumb:
+                    aid = m_thumb.group(1)
+                    if aid not in state['artifacts']:
+                        self._send_json(404, {'code': 'ARTIFACT_NOT_FOUND', 'error': 'artifact_not_found'})
+                        return
+                    self._send_json(200, {
+                        'artifact_id': aid,
+                        'edge': 320,
+                        'media_type': 'image/webp',
+                        'size': len(thumb_webp_bytes),
+                        'data_b64': base64.b64encode(thumb_webp_bytes).decode('ascii'),
+                    })
+                    return
+                m_chunk = re.fullmatch(r'/api/artifacts/([^/]+)/chunk/(\d+)', self.path)
+                if m_chunk:
+                    aid, c_idx = m_chunk.group(1), int(m_chunk.group(2))
+                    art = state['artifacts'].get(aid)
+                    if not art:
+                        self._send_json(404, {'code': 'ARTIFACT_NOT_FOUND', 'error': 'artifact_not_found'})
+                        return
+                    data = art['bytes']
+                    total_chunks = art.get('chunks', 1)
+                    mid = max(1, len(data) // total_chunks)
+                    slices = [data[:mid], data[mid:]] if total_chunks == 2 else [data]
+                    if c_idx >= len(slices):
+                        self._send_json(400, {'code': 'CHUNK_OUT_OF_RANGE', 'error': 'chunk_out_of_range'})
+                        return
+                    self._send_json(200, {
+                        'artifact_id': aid,
+                        'media_type': art['media_type'],
+                        'size': len(data),
+                        'chunk_index': c_idx,
+                        'total_chunks': len(slices),
+                        'data_b64': base64.b64encode(slices[c_idx]).decode('ascii'),
+                    })
+                    return
+                self._send_json(404, {'error': 'not_found'})
+
+            def do_POST(self):
+                if not self._check_auth():
+                    return
+                length = int(self.headers.get('Content-Length') or '0')
+                raw_body = self.rfile.read(length) if length > 0 else b''
+
+                if self.path == '/api/tasks/query':
+                    body = json.loads(raw_body.decode('utf-8') or '{}')
+                    state['requests'][-1]['json'] = body
+                    if body.get('engine') == 'apimart':
+                        if state['apimart_empty']:
+                            self._send_json(200, {'tasks': [], 'cleanup_candidates': [], 'total': 0, 'has_more': False})
+                            return
+                        q = (body.get('q') or '').lower()
+                        all_tasks = list(state['tasks'].values())
+                        if q:
+                            all_tasks = [
+                                t for t in all_tasks
+                                if q in t['task_id'].lower()
+                                or q in (t.get('request_params', {}).get('prompt', '').lower())
+                            ]
+                        cands = [
+                            {'task_id': 'imgtask-review002', 'status': 'running', 'phase': 'submission_unknown'},
+                            {'task_id': 'imgtask-fail003', 'status': 'failed', 'phase': None},
+                        ]
+                        self._send_json(200, {
+                            'tasks': all_tasks,
+                            'cleanup_candidates': cands if body.get('cleanup_summary') else [],
+                            'total': len(all_tasks),
+                            'limit': body.get('limit', 100),
+                            'offset': body.get('offset', 0),
+                            'has_more': False,
+                        })
+                        return
+                    # Unfiltered query across all engines (most recent tasks first, including apimart when non-empty)
+                    unfiltered = ([] if state['apimart_empty'] else list(state['tasks'].values())) + [
+                        {'task_id': 'imgtask-other', 'project_id': 'proj-fallback-777', 'engine': 'codex'},
+                    ]
+                    self._send_json(200, {
+                        'tasks': unfiltered[:int(body.get('limit', 10))],
+                        'total': len(unfiltered),
+                        'has_more': False,
+                    })
+                    return
+
+                if self.path == '/api/tasks/cleanup':
+                    body = json.loads(raw_body.decode('utf-8') or '{}')
+                    state['cleanup_calls'].append(body)
+                    self._send_json(200, {
+                        'ok': True,
+                        'recovered_count': 1 if body.get('clean_unknown') else 0,
+                        'cleaned_unknown_count': 0,
+                        'cleaned_failed_count': 1 if body.get('clean_failed') else 0,
+                    })
+                    return
+
+                if self.path == '/api/artifacts/upload':
+                    ctype = self.headers.get('Content-Type', '')
+                    msg = BytesParser(policy=default_email_policy).parsebytes(
+                        f'Content-Type: {ctype}\r\nMIME-Version: 1.0\r\n\r\n'.encode('utf-8') + raw_body
+                    )
+                    proj_id = 'default'
+                    file_bytes = b''
+                    file_name = ''
+                    file_mime = 'image/png'
+                    for part in msg.iter_parts():
+                        disp_name = part.get_param('name', header='content-disposition')
+                        if disp_name == 'project_id':
+                            proj_id = part.get_content().strip()
+                        elif disp_name == 'file':
+                            file_name = part.get_filename() or 'upload.png'
+                            file_mime = part.get_content_type()
+                            payload_bytes = part.get_payload(decode=True)
+                            file_bytes = payload_bytes if isinstance(payload_bytes, bytes) else b''
+                    new_aid = f'art_upload_{len(state["uploads"]) + 1:03d}'
+                    state['uploads'].append({
+                        'artifact_id': new_aid,
+                        'project_id': proj_id,
+                        'filename': file_name,
+                        'mime_type': file_mime,
+                        'size': len(file_bytes),
+                    })
+                    state['artifacts'][new_aid] = {'media_type': file_mime, 'bytes': file_bytes, 'chunks': 1}
+                    self._send_json(201, {
+                        'status': 'completed',
+                        'project_id': proj_id,
+                        'artifact': {'artifact_id': new_aid, 'project_id': proj_id, 'media_type': file_mime},
+                    })
+                    return
+
+                if self.path == '/api/tasks':
+                    body = json.loads(raw_body.decode('utf-8') or '{}')
+                    state['created_tasks'].append(body)
+                    new_tid = f'imgtask-created-{len(state["created_tasks"]):03d}'
+                    created_doc = {
+                        'task_id': new_tid,
+                        'project_id': body.get('project_id', 'default'),
+                        'engine': body.get('engine'),
+                        'model': body.get('model'),
+                        'status': 'queued',
+                        'request_params': body,
+                    }
+                    state['tasks'][new_tid] = created_doc
+                    self._send_json(201, created_doc)
+                    return
+
+                self._send_json(404, {'error': 'not_found'})
+
+        httpd = ThreadingHTTPServer(('127.0.0.1', 0), MockImageMCPHandler)
+        port = httpd.server_address[1]
+        server_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        server_thread.start()
+
+        # Poison HTTP_PROXY / HTTPS_PROXY to prove ImageMCPClient enforces trust_env=False (proxy bypass)
+        old_http_proxy = os.environ.get('HTTP_PROXY')
+        old_https_proxy = os.environ.get('HTTPS_PROXY')
+        os.environ['HTTP_PROXY'] = 'http://127.0.0.1:1'
+        os.environ['HTTPS_PROXY'] = 'http://127.0.0.1:1'
+        ssot_service = None
+        try:
+            ssot_service = APIMart(
+                Store(self.db_path, self.key),
+                client=self.http,
+                sleep_fn=lambda _: None,
+                image_mcp_url=f'http://127.0.0.1:{port}/',
+                image_mcp_token=f'  {imcp_token}  ',
+            )
+            ssot_mgmt = TestClient(create_app(ssot_service, self.mgmt_token))
+            studio_headers = {
+                **self.mgmt_headers,
+                'X-Station-Id': 'station-5090-dev',
+                'X-VF-Include-NSFW': '1',
+            }
+
+            # 1. Page 1/2 search (exclude_hidden=True) routes to Image MCP & recovers 100% full prompt + local billing
+            w_resp = ssot_mgmt.post('/v1/calls/search', headers=studio_headers, json={
+                'exclude_hidden': True,
+                'limit': 100,
+                'offset': 0,
+            })
+            self.assertEqual(w_resp.status_code, 200, w_resp.text)
+            w_body = w_resp.json()
+            self.assertEqual(w_body['total'], 3)
+            self.assertEqual(w_body['default_project_id'], 'proj-drama-001')
+
+            last_req = state['requests'][-1]
+            self.assertEqual(last_req['path'], '/api/tasks/query')
+            self.assertEqual(last_req['headers']['x-user-id'], self.user)
+            self.assertEqual(last_req['headers']['x-organization-id'], self.org)
+            self.assertEqual(last_req['headers']['x-station-id'], 'station-5090-dev')
+            self.assertEqual(last_req['headers']['x-vf-include-nsfw'], '1')
+            self.assertEqual(last_req['json']['engine'], 'apimart')
+            self.assertTrue(last_req['json']['cleanup_summary'])
+
+            by_id = {item['task_id']: item for item in w_body['items']}
+            hist_item = by_id['imgtask-hist001']
+            self.assertEqual(hist_item['call_id'], 'imgtask-hist001')
+            self.assertEqual(hist_item['artifact_id'], 'art_out_hist001')
+            self.assertEqual(hist_item['project_id'], 'proj-drama-001')
+            self.assertIn('恢复自 Image MCP 的完整电影级长提示词', hist_item['prompt'])
+            self.assertEqual(hist_item['action'], 'edit')
+            self.assertEqual(hist_item['operation'], 'image.edit')
+            self.assertEqual(hist_item['state'], 'completed')
+            self.assertEqual(hist_item['cleanup_kind'], '')
+            self.assertEqual(hist_item['settlement_amount'], '0.056')
+            self.assertEqual(hist_item['estimated_cost'], '0.056')
+            self.assertEqual(hist_item['settlement']['amount'], '0.056')
+            self.assertEqual(hist_item['account_id'], acc_id)
+            self.assertEqual(hist_item['account_name'], 'APIMart Gold')
+            self.assertIsNone(hist_item['thumb_data_url'])
+            self.assertEqual(hist_item['params']['sref'], 'https://cdn.example.com/ref.png')
+            self.assertNotIn('secret999', json.dumps(hist_item))
+            self.assertEqual(hist_item['params']['source_artifact_id'], 'art_src_base01')
+            self.assertEqual(hist_item['params']['reference_artifact_ids'], ['art_ref_extra02'])
+
+            self.assertEqual(by_id['imgtask-review002']['state'], 'running')
+            self.assertEqual(by_id['imgtask-review002']['cleanup_kind'], 'review')
+            self.assertEqual(by_id['imgtask-review002']['operation'], 'image.generate')
+            self.assertTrue(by_id['imgtask-review002']['params']['thinking'])
+
+            self.assertEqual(by_id['imgtask-fail003']['state'], 'failed')
+            self.assertEqual(by_id['imgtask-fail003']['cleanup_kind'], 'failed')
+            self.assertEqual(by_id['imgtask-fail003']['estimated_cost'], '0.041')
+
+            # Default project inference fallback when user has 0 apimart tasks yet
+            state['apimart_empty'] = True
+            empty_resp = ssot_mgmt.post('/v1/calls/search', headers=studio_headers, json={'ssot_works': True})
+            state['apimart_empty'] = False
+            self.assertEqual(empty_resp.status_code, 200, empty_resp.text)
+            self.assertEqual(empty_resp.json()['items'], [])
+            self.assertEqual(empty_resp.json()['default_project_id'], 'proj-fallback-777')
+
+            # 2. Page 3 (渠道管理 -> 调用结算日志, exclude_hidden absent/false) stays 100% on local SQLite!
+            req_count_before_ledger = len(state['requests'])
+            ledger_resp = ssot_mgmt.post('/v1/calls/search', headers=studio_headers, json={'limit': 50, 'offset': 0})
+            self.assertEqual(ledger_resp.status_code, 200, ledger_resp.text)
+            self.assertEqual(len(state['requests']), req_count_before_ledger)
+            ledger_doc = ledger_resp.json()
+            self.assertEqual(ledger_doc['total'], 2)
+            self.assertEqual(ledger_doc['summary']['settlement']['amount'], '0.168')
+            ledger_tids = {item['task_id'] for item in ledger_doc['items']}
+            self.assertEqual(ledger_tids, {'imgtask-hist001', 'imgtask-ledger999'})
+
+            # 3. POST /v1/calls/media: thumbnail (320px WebP), multi-chunk full image, input lookup, and >2.8MiB downscale
+            m_thumb = ssot_mgmt.post('/v1/calls/media', headers=studio_headers, json={
+                'call_id': 'imgtask-hist001',
+                'artifact_id': 'art_out_hist001',
+                'kind': 'output',
+                'thumb': True,
+            })
+            self.assertEqual(m_thumb.status_code, 200, m_thumb.text)
+            self.assertEqual(m_thumb.json()['artifact_id'], 'art_out_hist001')
+            self.assertEqual(
+                m_thumb.json()['data_url'],
+                'data:image/webp;base64,' + base64.b64encode(thumb_webp_bytes).decode('ascii'),
+            )
+
+            m_full = ssot_mgmt.post('/v1/calls/media', headers=studio_headers, json={
+                'call_id': 'imgtask-hist001',
+                'kind': 'output',
+                'thumb': False,
+            })
+            self.assertEqual(m_full.status_code, 200, m_full.text)
+            self.assertEqual(m_full.json()['artifact_id'], 'art_out_hist001')
+            self.assertEqual(
+                m_full.json()['data_url'],
+                'data:image/png;base64,' + base64.b64encode(full_png_bytes).decode('ascii'),
+            )
+
+            m_input_1 = ssot_mgmt.post('/v1/calls/media', headers=studio_headers, json={
+                'task_id': 'imgtask-hist001',
+                'kind': 'input',
+                'index': 1,
+                'thumb': True,
+            })
+            self.assertEqual(m_input_1.status_code, 200, m_input_1.text)
+            self.assertEqual(m_input_1.json()['artifact_id'], 'art_ref_extra02')
+
+            m_oversized = ssot_mgmt.post('/v1/calls/media', headers=studio_headers, json={
+                'artifact_id': 'art_oversized',
+                'thumb': False,
+            })
+            self.assertEqual(m_oversized.status_code, 200, m_oversized.text)
+            self.assertLess(len(m_oversized.content), 3_900_000)
+            self.assertEqual(m_oversized.json()['mime_type'], 'image/webp')
+            decoded_over = base64.b64decode(m_oversized.json()['data_url'].split(',', 1)[1])
+            self.assertLessEqual(len(decoded_over), 2_800_000)
+
+            # 4. POST /v1/calls/cleanup forwards engine="apimart" + clean_unknown + clean_failed + task_ids
+            c_resp = ssot_mgmt.post('/v1/calls/cleanup', headers=studio_headers, json={
+                'items': [
+                    {'call_id': 'imgtask-review002', 'kind': 'review'},
+                    {'task_id': 'imgtask-fail003', 'kind': 'failed'},
+                    {'task_id': 'imgtask-keep004', 'kind': 'review'},
+                ],
+            })
+            self.assertEqual(c_resp.status_code, 200, c_resp.text)
+            self.assertEqual(c_resp.json(), {'schema_version': 1, 'recovered': 1, 'removed': 1, 'kept': 1})
+            self.assertEqual(state['cleanup_calls'][-1], {
+                'engine': 'apimart',
+                'clean_unknown': True,
+                'clean_failed': True,
+                'task_ids': ['imgtask-review002', 'imgtask-fail003', 'imgtask-keep004'],
+            })
+
+            # 5. POST /v1/calls/inputs multipart upload & POST /v1/calls/submit -> Image MCP POST /api/tasks
+            ref_url = 'data:image/png;base64,' + base64.b64encode(_png_bytes((11, 22, 33))).decode('ascii')
+            up_resp = ssot_mgmt.post('/v1/calls/inputs', headers=studio_headers, json={
+                'data_url': ref_url,
+                'filename': 'hero_base.png',
+            })
+            self.assertEqual(up_resp.status_code, 200, up_resp.text)
+            up_body = up_resp.json()
+            self.assertEqual(up_body['artifact_id'], 'art_upload_001')
+            self.assertEqual(up_body['input_id'], 'art_upload_001')
+            # Inferred from user's first Image MCP task since project_id was omitted
+            self.assertEqual(up_body['project_id'], 'proj-drama-001')
+            self.assertEqual(up_body['mime'], 'image/png')
+            self.assertTrue(up_body['thumb_data_url'].startswith('data:image/webp;base64,'))
+            self.assertEqual(state['uploads'][-1]['filename'], 'hero_base.png')
+
+            # Submit edit task combining existing artwork artifact_id (no re-upload!) + uploaded input
+            sub_edit = ssot_mgmt.post('/v1/calls/submit', headers=studio_headers, json={
+                'operation_id': 'ui-ssot-edit-001',
+                'project_id': 'proj-custom-888',
+                'account_id': acc_id,
+                'model_id': 'midjourney-v8.2',
+                'action': 'edit',
+                'prompt': '将 @底图 转为冷调电影夜景并参考 @图片2 光影',
+                'params': {
+                    'aspect_ratio': '16:9',
+                    'speed': 'turbo',
+                    'raw': True,
+                    'hd': True,
+                    'stylize': 220,
+                    'sref': '998877',
+                    'sw': 150,
+                },
+                'inputs': [
+                    {'artifact_id': 'art_out_hist001'},
+                    {'input_id': up_body['input_id']},
+                ],
+            })
+            self.assertEqual(sub_edit.status_code, 201, sub_edit.text)
+            self.assertEqual(sub_edit.json()['call_id'], 'imgtask-created-001')
+            self.assertEqual(sub_edit.json()['task_id'], 'imgtask-created-001')
+            self.assertEqual(sub_edit.json()['state'], 'queued')
+
+            sent_task = state['created_tasks'][-1]
+            self.assertEqual(sent_task['engine'], 'apimart')
+            self.assertEqual(sent_task['project_id'], 'proj-custom-888')
+            self.assertEqual(sent_task['idempotency_key'], 'ui-ssot-edit-001')
+            self.assertEqual(sent_task['model'], 'midjourney-v8.2')
+            self.assertEqual(sent_task['action'], 'edit')
+            self.assertEqual(sent_task['source_artifact_id'], 'art_out_hist001')
+            self.assertEqual(sent_task['reference_artifact_ids'], ['art_upload_001'])
+            self.assertEqual(sent_task['channel_account_id'], acc_id)
+            self.assertEqual(sent_task['speed'], 'turbo')
+            self.assertEqual(sent_task['stylize'], 220)
+
+            # Submit generate task with reference images -> reference_artifact_ids only
+            sub_gen = ssot_mgmt.post('/v1/calls/submit', headers=studio_headers, json={
+                'operation_id': 'ui-ssot-gen-002',
+                'model_id': 'midjourney-v9',
+                'action': 'generate',
+                'prompt': 'epic mountain fortress --thinking',
+                'params': {'aspect_ratio': '16:9', 'speed': 'fast', 'thinking': True},
+                'artifact_ids': ['art_upload_001'],
+            })
+            self.assertEqual(sub_gen.status_code, 201, sub_gen.text)
+            sent_gen = state['created_tasks'][-1]
+            self.assertEqual(sent_gen['action'], 'generate')
+            self.assertNotIn('source_artifact_id', sent_gen)
+            self.assertEqual(sent_gen['reference_artifact_ids'], ['art_upload_001'])
+            self.assertEqual(sent_gen['project_id'], 'proj-drama-001')
+
+            # Error responses >= 400 always carry top-level UPPER_SNAKE_CASE "code"
+            bad_sub = ssot_mgmt.post('/v1/calls/submit', headers=studio_headers, json={
+                'operation_id': 'ui-ssot-bad-v9-edit',
+                'model_id': 'midjourney-v9',
+                'action': 'edit',
+                'prompt': 'invalid v9 edit',
+                'inputs': [{'artifact_id': 'art_out_hist001'}],
+            })
+            self.assertEqual(bad_sub.status_code, 400)
+            self.assertEqual(bad_sub.json()['code'], 'CAPABILITY_NOT_SUPPORTED')
+        finally:
+            if ssot_service is not None:
+                ssot_service.image_mcp.close()
+            httpd.shutdown()
+            httpd.server_close()
+            if old_http_proxy is None:
+                os.environ.pop('HTTP_PROXY', None)
+            else:
+                os.environ['HTTP_PROXY'] = old_http_proxy
+            if old_https_proxy is None:
+                os.environ.pop('HTTPS_PROXY', None)
+            else:
+                os.environ['HTTPS_PROXY'] = old_https_proxy
 
 
 if __name__ == '__main__':

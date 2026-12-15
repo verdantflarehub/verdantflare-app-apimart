@@ -307,6 +307,28 @@ def _decode_image_bytes(raw: bytes) -> dict:
     return image({'mime_type': mime, 'data': encoded})
 
 
+def _stored_images(obj: dict) -> list[dict]:
+    if isinstance(obj, dict) and isinstance(obj.get('images'), list) and obj['images']:
+        return [item for item in obj['images'] if isinstance(item, dict) and item.get('data')]
+    if isinstance(obj, dict) and obj.get('data'):
+        return [obj]
+    return []
+
+
+def _fetch_images(client, urls: list[str], *, timeout: int = 60) -> dict:
+    decoded: list[dict] = []
+    for url in urls[:4]:
+        img_resp = client.get(url, timeout=timeout, follow_redirects=True)
+        if not img_resp.is_success:
+            if not decoded:
+                raise ValueError('image_download_failed')
+            continue
+        decoded.append(_decode_image_bytes(img_resp.content))
+    if not decoded:
+        raise ValueError('image_download_failed')
+    return {**decoded[0], 'images': decoded}
+
+
 class Execution:
     def __init__(self, calls, client, *, transport=None, sleep_fn=None):
         self.calls, self.client, self.transport = calls, client, transport
@@ -417,10 +439,7 @@ class Execution:
                 urls = _extract_image_urls(data)
                 if not urls:
                     raise UpstreamGenerationFailed('no_image_returned', provider_id=task_id)
-                img_resp = client.get(urls[0], timeout=60, follow_redirects=True)
-                if not img_resp.is_success:
-                    raise ValueError('image_download_failed')
-                return _decode_image_bytes(img_resp.content)
+                return _fetch_images(client, urls, timeout=60)
             if status in {'failed', 'failure', 'error', 'cancelled', 'canceled'}:
                 detail = _extract_error_detail(data)
                 lower = (detail or '').lower()
@@ -430,23 +449,29 @@ class Execution:
                 raise httpx.TimeoutException('poll_timeout')
             self.sleep_fn(self.poll_interval)
 
-    def resolve_source_call_image(self, organization: str, identifier: str) -> dict:
+    def resolve_source_call_image(self, organization: str, identifier: str, output_idx: int = 0) -> dict:
+        if type(output_idx) is not int or not 0 <= output_idx < 4:
+            raise ValueError('invalid_references')
         row = self.calls.find_call(organization, identifier)
         with self.calls.store.connect() as db:
             res = db.execute('SELECT ciphertext FROM channel_results WHERE call_id=?', (row['id'],)).fetchone()
         if res is None:
             raise KeyError('result_not_available')
         obj = json.loads(self.calls.store.cipher.decrypt(res['ciphertext']))
-        raw = base64.b64decode(obj['data'])
+        imgs = _stored_images(obj)
+        if output_idx >= len(imgs):
+            raise KeyError('result_not_available')
+        chosen = imgs[output_idx]
+        raw = base64.b64decode(chosen['data'])
         if len(raw) > 10 * 1024 * 1024:
-            bounded = encode_bounded_media(obj, max_data_url_bytes=2_700_000)
+            bounded = encode_bounded_media(chosen, max_data_url_bytes=2_700_000)
             parsed = parse_data_url(bounded['data_url'], source=True)
             return {'mime_type': parsed['mime_type'], 'data': parsed['data']}
-        checked = image({'mime_type': obj['mime_type'], 'data': obj['data']}, source=True)
+        checked = image({'mime_type': chosen['mime_type'], 'data': chosen['data']}, source=True)
         return {'mime_type': checked['mime_type'], 'data': checked['data']}
 
-    def media(self, organization: str, identifier: str, *, kind: str = 'output', idx: int = 0) -> dict:
-        if kind not in {'output', 'input'} or type(idx) is not int or not 0 <= idx < 4:
+    def media(self, organization: str, identifier: str, *, kind: str = 'output', idx: int = 0, thumb: bool = False) -> dict:
+        if kind not in {'output', 'input'} or type(idx) is not int or not 0 <= idx < 4 or type(thumb) is not bool:
             raise ValueError('invalid_request')
         row = self.calls.find_call(organization, identifier)
         if kind == 'input':
@@ -462,12 +487,26 @@ class Execution:
                 'height': parsed['height'],
                 'data_url': thumbs[idx],
             }
+        if thumb and idx == 0 and row.get('thumb_data_url'):
+            return {
+                'schema_version': 1,
+                'call_id': row['id'],
+                'mime_type': 'image/webp',
+                'data_url': row['thumb_data_url'],
+            }
         with self.calls.store.connect() as db:
             res = db.execute('SELECT ciphertext FROM channel_results WHERE call_id=?', (row['id'],)).fetchone()
         if res is None:
             raise KeyError('result_not_available')
         obj = json.loads(self.calls.store.cipher.decrypt(res['ciphertext']))
-        bounded = encode_bounded_media(obj)
+        imgs = _stored_images(obj)
+        if idx >= len(imgs):
+            raise KeyError('result_not_available')
+        chosen = imgs[idx]
+        if thumb:
+            thumb_url = make_webp_thumb(chosen['data'], max_edge=480, quality=84)
+            return {'schema_version': 1, 'call_id': row['id'], 'mime_type': 'image/webp', 'data_url': thumb_url}
+        bounded = encode_bounded_media(chosen)
         return {'schema_version': 1, 'call_id': row['id'], **bounded}
 
     def prepare(self, organization, caller, operation, task, model, value, account, ceiling, *,
@@ -597,13 +636,15 @@ class Execution:
             if row is None or row['state'] in {'completed', 'failed', 'rejected'}:
                 return
             if output is not None:
+                out_count = max(1, len(_stored_images(output)))
                 encrypted = self.calls.store.cipher.encrypt(json.dumps(output).encode())
                 db.execute('INSERT OR REPLACE INTO channel_results VALUES (?,?,?)', (call_id, encrypted, timestamp))
                 db.execute("UPDATE channel_calls SET state='completed',accepted=1,"
                            "provider_request_id=COALESCE(?,provider_request_id),"
                            "thumb_data_url=COALESCE(?,thumb_data_url),"
+                           "output_count=?,"
                            "updated_at=?,finished_at=?,revision=revision+1 WHERE id=?",
-                           (provider_id, thumb, timestamp, timestamp, call_id))
+                           (provider_id, thumb, out_count, timestamp, timestamp, call_id))
             else:
                 db.execute("UPDATE channel_calls SET state='failed',accepted=1,provider_request_id=COALESCE(?,provider_request_id),"
                            "reason_code=?,error_json=?,updated_at=?,finished_at=?,revision=revision+1 WHERE id=?",
@@ -636,10 +677,7 @@ class Execution:
                     urls = _extract_image_urls(data)
                     if not urls:
                         return 'unknown', None
-                    img_resp = client.get(urls[0], timeout=30, follow_redirects=True)
-                    if not img_resp.is_success:
-                        return 'unknown', None
-                    return 'recovered', _decode_image_bytes(img_resp.content)
+                    return 'recovered', _fetch_images(client, urls, timeout=30)
                 if status in {'failed', 'failure', 'error', 'cancelled', 'canceled'}:
                     detail = _extract_error_detail(data)
                     lower = (detail or '').lower()
@@ -784,14 +822,15 @@ class Execution:
                     if exists is None:
                         kept += 1
                         continue
+                    out_count = max(1, len(_stored_images(info)))
                     db.execute('INSERT OR REPLACE INTO channel_results VALUES (?,?,?)', (call_id, encrypted, ts))
                     db.execute(
                         "UPDATE channel_calls SET state='completed', accepted=1, gallery_hidden=0, "
                         "provider_request_id=COALESCE(?, provider_request_id), "
-                        "thumb_data_url=COALESCE(?, thumb_data_url), reason_code=NULL, error_json=NULL, "
+                        "thumb_data_url=COALESCE(?, thumb_data_url), output_count=?, reason_code=NULL, error_json=NULL, "
                         "finished_at=COALESCE(finished_at, ?), updated_at=?, revision=revision+1 "
                         "WHERE organization_id=? AND id=?",
-                        (provider_task_id, thumb, ts, ts, organization, call_id),
+                        (provider_task_id, thumb, out_count, ts, ts, organization, call_id),
                     )
                 recovered += 1
             elif outcome == 'failed' and info is not None:

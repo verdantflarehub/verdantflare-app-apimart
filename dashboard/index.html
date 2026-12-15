@@ -157,38 +157,44 @@
             </div>
 
             <div class="adv-popover" id="popAdv" hidden>
-              <div class="adv-grid-3">
+              <div id="popMore" class="adv-more-fields">
                 <div>
-                  <div class="adv-label">风格化 (--s)</div>
-                  <input id="paramStylize" class="mini-input num" type="number" min="0" max="1000" placeholder="100">
+                  <div class="adv-label">所属项目</div>
+                  <input id="projectIdInput" class="mini-input num" type="text" placeholder="自动沿用最近项目">
                 </div>
-                <div>
-                  <div class="adv-label">奇异度 (--w)</div>
-                  <input id="paramWeird" class="mini-input num" type="number" min="0" max="3000" placeholder="0">
+                <div class="adv-grid-3">
+                  <div>
+                    <div class="adv-label">风格化 (--s)</div>
+                    <input id="paramStylize" class="mini-input num" type="number" min="0" max="1000" placeholder="100">
+                  </div>
+                  <div>
+                    <div class="adv-label">奇异度 (--w)</div>
+                    <input id="paramWeird" class="mini-input num" type="number" min="0" max="3000" placeholder="0">
+                  </div>
+                  <div>
+                    <div class="adv-label">多样性 (--c)</div>
+                    <input id="paramChaos" class="mini-input num" type="number" min="0" max="100" placeholder="0">
+                  </div>
                 </div>
-                <div>
-                  <div class="adv-label">多样性 (--c)</div>
-                  <input id="paramChaos" class="mini-input num" type="number" min="0" max="100" placeholder="0">
+                <div class="adv-grid-2-1">
+                  <div>
+                    <div class="adv-label">风格参考 (--sref)</div>
+                    <input id="paramSref" class="mini-input num" type="text" placeholder="数字风格码、random 或 https://">
+                  </div>
+                  <div>
+                    <div class="adv-label">权重 (--sw)</div>
+                    <input id="paramSw" class="mini-input num" type="number" min="0" max="1000" placeholder="100">
+                  </div>
                 </div>
-              </div>
-              <div class="adv-grid-2-1">
-                <div>
-                  <div class="adv-label">风格参考 (--sref)</div>
-                  <input id="paramSref" class="mini-input num" type="text" placeholder="数字风格码、random 或 https://">
-                </div>
-                <div>
-                  <div class="adv-label">权重 (--sw)</div>
-                  <input id="paramSw" class="mini-input num" type="number" min="0" max="1000" placeholder="100">
-                </div>
-              </div>
-              <div class="adv-grid-2">
-                <div>
-                  <div class="adv-label">反向排除 (--no)</div>
-                  <input id="paramNo" class="mini-input" type="text" placeholder="卡通, 文字, 水印">
-                </div>
-                <div>
-                  <div class="adv-label">个性化 (--p)</div>
-                  <input id="paramPersonalize" class="mini-input num" type="text" placeholder="个性化或情绪板代码">
+                <div class="adv-grid-2">
+                  <div>
+                    <div class="adv-label">反向排除 (--no)</div>
+                    <input id="paramNo" class="mini-input" type="text" placeholder="卡通, 文字, 水印">
+                  </div>
+                  <div>
+                    <div class="adv-label">个性化 (--p)</div>
+                    <input id="paramPersonalize" class="mini-input num" type="text" placeholder="个性化或情绪板代码">
+                  </div>
                 </div>
               </div>
             </div>
@@ -212,7 +218,11 @@
             <span class="num stage-meta" id="stageMeta">等待选择或生成作品</span>
           </div>
           <div class="bar-group">
-            <button type="button" class="btn" id="continueEditBtn" disabled>✎ 以此结果继续编辑</button>
+            <div class="stage-view-switch" id="stageViewSwitch">
+              <button type="button" class="stage-view-btn active" id="viewQuadBtn" data-sview="quad">4 宫格候选</button>
+              <button type="button" class="stage-view-btn" id="viewSingleBtn" data-sview="single">单张大图 (#<span id="selCellNum">1</span>)</button>
+            </div>
+            <button type="button" class="btn" id="continueEditBtn" disabled>✎ 以候选 #<span id="editCellNum">1</span> 继续编辑</button>
             <a id="downloadBtn" class="btn" aria-disabled="true" download="apimart-output.png">↓ 下载原图</a>
           </div>
         </div>
@@ -220,8 +230,9 @@
         <div class="stage-canvas-box" id="stageCanvasBox">
           <div id="stagePlaceholder" class="stage-placeholder">
             <p class="stage-empty-title">在左侧输入提示词即可开始创作</p>
-            <p class="stage-empty-sub">支持 Midjourney v9 / v8.2 / Niji 8，也可以从「我的作品」点击任意成片查看高清大图或继续编辑</p>
+            <p class="stage-empty-sub">支持 Midjourney v9 / v8.2 / Niji 8，产出的 4 宫格候选将在此处居中呈现</p>
           </div>
+          <div class="candidate-quad" id="quadBox" hidden></div>
           <img id="singleStageImg" class="stage-single-img" alt="APIMart 生成成片" hidden>
         </div>
 

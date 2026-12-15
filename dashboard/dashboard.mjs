@@ -9,7 +9,17 @@ const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': 
 const money = (v, unit) => v == null ? '未知' : `${esc(v)} ${esc(unit || '单位未知')}`;
 
 const authLabels = { pending_verification: '待验证', active: '已验证', invalid: '授权失效', unavailable: '检查暂不可用' };
-const states = { acceptance_unknown: '受理待确认', queued: '已提交', in_queue: '排队中', in_progress: '生成中', completed: '已完成', failed: '失败', rejected: '未受理' };
+const states = {
+  acceptance_unknown: '受理待确认',
+  queued: '已提交',
+  in_queue: '排队中',
+  in_progress: '生成中',
+  running: '生成中',
+  completed: '已完成',
+  failed: '失败',
+  rejected: '未受理',
+  canceled: '已取消',
+};
 const reasons = {
   image_safety: '安全审查拒答',
   upstream_failed: '上游执行失败',
@@ -21,10 +31,11 @@ const reasons = {
   invalid_image_response: '图像解码失败',
 };
 
-const ACTIVE_STATES = new Set(['acceptance_unknown', 'queued', 'in_queue', 'in_progress']);
-const FAILED_STATES = new Set(['failed', 'rejected']);
+const ACTIVE_STATES = new Set(['acceptance_unknown', 'queued', 'in_queue', 'in_progress', 'running']);
+const FAILED_STATES = new Set(['failed', 'rejected', 'canceled']);
 const SPEED_COSTS = { relax: '$0.041', fast: '$0.056', turbo: '$0.112' };
 const SPEED_LABELS = { relax: 'Relax', fast: 'Fast', turbo: 'Turbo' };
+const THUMB_CONCURRENCY = 6;
 
 let activePage = 'works'; // 'works' | 'studio' | 'manage'
 let manageSub = 'accounts'; // 'accounts' | 'ledger'
@@ -47,13 +58,22 @@ let selectedSpeed = 'fast';
 let rawOn = true;
 let hdOn = true;
 let thinkingOn = false;
-let studioRefs = []; // Array of { input_id?, source_call_id?, data_url?, thumb }
+let defaultProjectId = '';
+let projectIdTouched = false;
+let studioRefs = []; // Array of { artifact_id?, input_id?, source_call_id?, output_idx?, data_url?, thumb }
 let activeWorkId = null;
+let stageView = 'quad'; // 'quad' | 'single'
+let selectedCellIdx = 0; // 0..3
 let studioHydratedOnce = false;
 let submittingStudio = false;
 let uploadingRef = false;
 let pollTimer = null;
 const mediaCache = new Map();
+const thumbCache = new Map();
+const thumbInFlight = new Set();
+const thumbFailed = new Set();
+const thumbQueue = [];
+let activeThumbWorkers = 0;
 let mediaLoadToken = 0;
 
 let disposed = false, visible = true, busy = false, composing = false, deleting = null, operation = null;
@@ -232,11 +252,197 @@ function shortModel(modelId) {
   return String(modelId || 'midjourney-v8.2').replace(/^midjourney-/, '');
 }
 
+function workAction(item) {
+  return (item?.action === 'edit' || item?.operation === 'edit' || item?.operation === 'image.edit')
+    ? 'edit'
+    : 'generate';
+}
+
 function workCostLabel(item) {
   if (item?.settlement?.amount != null) return `$${item.settlement.amount}`;
+  if (item?.settlement_amount != null) return `$${item.settlement_amount}`;
+  if (item?.estimated_cost != null) return `$${item.estimated_cost}`;
   if (item?.budget?.amount != null) return `$${item.budget.amount}`;
   const sp = String(item?.params?.speed || 'fast').toLowerCase();
   return SPEED_COSTS[sp] || '$0.056';
+}
+
+function currentProjectId() {
+  return ($('#projectIdInput')?.value || '').trim() || defaultProjectId || '';
+}
+
+function syncProjectIdFromData(data) {
+  const inferred = String(
+    data?.default_project_id || worksItems.find(w => w?.project_id)?.project_id || ''
+  ).trim();
+  if (!inferred) return;
+  defaultProjectId = inferred;
+  const inp = $('#projectIdInput');
+  if (inp && (!projectIdTouched || !inp.value.trim())) {
+    inp.value = inferred;
+  }
+}
+
+function workThumbKey(w) {
+  return String(w?.artifact_id || w?.call_id || w?.task_id || '').trim();
+}
+
+function getWorkThumb(w) {
+  if (!w) return '';
+  if (w.thumb_data_url) return w.thumb_data_url;
+  const aid = String(w.artifact_id || '').trim();
+  if (aid && thumbCache.has(aid)) return thumbCache.get(aid);
+  const cid = String(w.call_id || w.task_id || '').trim();
+  if (cid && thumbCache.has(cid)) return thumbCache.get(cid);
+  return '';
+}
+
+function applyCachedThumbs(items) {
+  for (const w of items || []) {
+    const cached = getWorkThumb(w);
+    if (cached && !w.thumb_data_url) w.thumb_data_url = cached;
+  }
+}
+
+function patchDomThumbnail(keys, dataUrl) {
+  for (const key of keys) {
+    if (!key) continue;
+    for (const cardThumb of $$('.card-thumb[data-thumb-key]')) {
+      if (cardThumb.dataset.thumbKey === key) {
+        const ph = cardThumb.querySelector('.thumb-placeholder');
+        if (ph) {
+          const img = document.createElement('img');
+          img.src = dataUrl;
+          img.alt = cardThumb.dataset.thumbAlt || key;
+          img.loading = 'lazy';
+          ph.replaceWith(img);
+        }
+      }
+    }
+    for (const filmEl of $$('.film-thumb[data-thumb-key]')) {
+      if (filmEl.dataset.thumbKey === key && !filmEl.querySelector('img')) {
+        const img = document.createElement('img');
+        img.src = dataUrl;
+        img.alt = key;
+        filmEl.innerHTML = '';
+        filmEl.append(img);
+      }
+    }
+    for (const histEl of $$('.hist-pick[data-thumb-key]')) {
+      if (histEl.dataset.thumbKey === key && !histEl.querySelector('img')) {
+        const img = document.createElement('img');
+        img.src = dataUrl;
+        img.alt = key;
+        histEl.innerHTML = '';
+        histEl.append(img);
+      }
+    }
+    for (const refEl of $$('.ref-tile[data-ref-thumb-key]')) {
+      if (refEl.dataset.refThumbKey === key && !refEl.querySelector('img')) {
+        const ph = refEl.querySelector('.thumb-placeholder');
+        const img = document.createElement('img');
+        img.src = dataUrl;
+        img.alt = refEl.dataset.refAlt || key;
+        if (ph) ph.replaceWith(img);
+        else refEl.prepend(img);
+      }
+    }
+  }
+}
+
+function pumpThumbQueue() {
+  if (disposed) return;
+  while (activeThumbWorkers < THUMB_CONCURRENCY && thumbQueue.length > 0) {
+    const job = thumbQueue.shift();
+    if (!job || thumbInFlight.has(job.key)) continue;
+    if (thumbCache.has(job.key)) continue;
+    thumbInFlight.add(job.key);
+    activeThumbWorkers++;
+    (async () => {
+      try {
+        const payload = {
+          kind: 'output',
+          thumb: true,
+          ...(job.call_id ? { call_id: job.call_id } : {}),
+          ...(job.artifact_id ? { artifact_id: job.artifact_id } : {}),
+        };
+        const res = await call('POST', '/calls/media', payload);
+        if (disposed || !res?.data_url) return;
+        const keys = Array.from(new Set([job.key, job.artifact_id, job.call_id, res.artifact_id].filter(Boolean)));
+        for (const k of keys) thumbCache.set(k, res.data_url);
+        for (const w of worksItems) {
+          if ((job.artifact_id && w.artifact_id === job.artifact_id) || (job.call_id && w.call_id === job.call_id)) {
+            w.thumb_data_url = res.data_url;
+          }
+        }
+        for (const r of studioRefs) {
+          if (!r.thumb && ((r.artifact_id && keys.includes(r.artifact_id)) || (r.source_call_id && keys.includes(r.source_call_id)))) {
+            r.thumb = res.data_url;
+          }
+        }
+        patchDomThumbnail(keys, res.data_url);
+        if (activePage === 'studio' && activeWorkId && keys.includes(activeWorkId)) {
+          const imgEl = $('#singleStageImg');
+          const phEl = $('#stagePlaceholder');
+          if (imgEl && imgEl.hidden && !mediaCache.has(activeWorkId)) {
+            if (phEl) phEl.hidden = true;
+            imgEl.src = res.data_url;
+            imgEl.hidden = false;
+          }
+        }
+      } catch {
+        thumbFailed.add(job.key);
+      } finally {
+        thumbInFlight.delete(job.key);
+        activeThumbWorkers = Math.max(0, activeThumbWorkers - 1);
+        pumpThumbQueue();
+      }
+    })();
+  }
+}
+
+function enqueueThumbLoads(items) {
+  for (const w of items || []) {
+    if (!w || w.state !== 'completed' || getWorkThumb(w)) continue;
+    const key = workThumbKey(w);
+    if (!key || thumbInFlight.has(key) || thumbFailed.has(key)) continue;
+    if (!thumbQueue.some(q => q.key === key)) {
+      thumbQueue.push({
+        key,
+        artifact_id: String(w.artifact_id || '').trim(),
+        call_id: String(w.call_id || w.task_id || '').trim(),
+      });
+    }
+  }
+  pumpThumbQueue();
+}
+
+function enqueueArtifactThumb(artifactId) {
+  const aid = String(artifactId || '').trim();
+  if (!aid || thumbCache.has(aid) || thumbInFlight.has(aid) || thumbFailed.has(aid)) return;
+  if (!thumbQueue.some(q => q.key === aid)) {
+    thumbQueue.push({ key: aid, artifact_id: aid, call_id: '' });
+  }
+  pumpThumbQueue();
+}
+
+function stageMediaKey(callId, idx = 0, thumb = false) {
+  return `${callId}:${idx}:${thumb ? 1 : 0}`;
+}
+
+function makeWorkRef(w, outputIdx = 0) {
+  const cachedThumb = mediaCache.get(stageMediaKey(w.call_id, outputIdx, true))?.data_url
+    || mediaCache.get(stageMediaKey(w.call_id, outputIdx, false))?.data_url
+    || (outputIdx === 0 ? (getWorkThumb(w) || mediaCache.get(w.call_id)?.data_url || '') : '');
+  if (outputIdx > 0) {
+    return { source_call_id: w.call_id, output_idx: outputIdx, thumb: cachedThumb };
+  }
+  const aid = String(w.artifact_id || '').trim();
+  const ref = aid
+    ? { artifact_id: aid, source_call_id: w.call_id, thumb: cachedThumb }
+    : { source_call_id: w.call_id, thumb: cachedThumb };
+  if (!cachedThumb) enqueueThumbLoads([w]);
+  return ref;
 }
 
 function formatWorkTime(iso) {
@@ -305,7 +511,7 @@ function filteredWorks() {
   return worksItems.filter(w => {
     if (w.gallery_hidden) return false;
     if (worksModel !== 'all' && w.model_id !== worksModel) return false;
-    if (worksMode !== 'all' && w.operation !== worksMode) return false;
+    if (worksMode !== 'all' && workAction(w) !== worksMode) return false;
     if (worksStateTab === 'completed' && w.state !== 'completed') return false;
     if (worksStateTab === 'active' && !isRunningWork(w)) return false;
     if (worksStateTab === 'review' && w.cleanup_kind !== 'review') return false;
@@ -439,8 +645,12 @@ function renderWorks() {
     const errReason = reasons[w.reason_code] || (typeof w.error === 'object' && w.error ? w.error.message : '') || statusLabelText;
 
     let thumbInner = '';
-    if (w.thumb_data_url) {
-      thumbInner = `<img src="${esc(w.thumb_data_url)}" alt="${esc(w.prompt || w.task_id)}" loading="lazy">`;
+    const thumbUrl = getWorkThumb(w);
+    const tKey = workThumbKey(w);
+    if (thumbUrl) {
+      thumbInner = `<img src="${esc(thumbUrl)}" alt="${esc(w.prompt || w.task_id)}" loading="lazy">`;
+    } else if (isDone && tKey && !thumbFailed.has(tKey)) {
+      thumbInner = `<div class="thumb-placeholder"><span class="spinner"></span><span>加载缩略图…</span></div>`;
     } else if (isActive) {
       thumbInner = `<div class="thumb-placeholder"><span class="spinner"></span><span>${esc(states[w.state] || '生成中')}…</span></div>`;
     } else if (isReview) {
@@ -450,7 +660,7 @@ function renderWorks() {
     }
 
     return `<article class="gallery-card" data-work-open="${esc(w.call_id)}">
-      <div class="card-thumb">
+      <div class="card-thumb" data-thumb-key="${esc(tKey)}" data-thumb-alt="${esc(w.prompt || w.task_id)}">
         ${thumbInner}
         <span class="pill-overlay pill-status ${statusClass}">${esc(statusLabelText)}</span>
         <span class="pill-overlay pill-model num">${esc(shortModel(w.model_id))} · ${esc(ratio)}</span>
@@ -463,6 +673,7 @@ function renderWorks() {
       </div>
     </article>`;
   }).join('');
+  enqueueThumbLoads(list);
   resize();
 }
 
@@ -554,7 +765,7 @@ function syncStudioUI() {
       ? '正在提交任务…'
       : uploadingRef
         ? '正在上传参考图…'
-        : (isEdit ? '生成编辑图像' : '生成图像');
+        : (isEdit ? '生成 4 候选编辑图像' : '生成 4 候选图像');
   }
   if ($('#ctaPrice')) $('#ctaPrice').textContent = SPEED_COSTS[selectedSpeed] || '$0.056';
   if ($('#clearRefsBtn')) $('#clearRefsBtn').hidden = !isEdit || studioRefs.length === 0;
@@ -566,8 +777,12 @@ function syncStudioUI() {
     }
     studioRefs.forEach((ref, i) => {
       const tag = i === 0 ? '@底图' : `@图片${i + 1}`;
-      tiles.push(`<div class="ref-tile">
-        <img src="${esc(ref.thumb)}" alt="${tag}">
+      const rKey = String(ref.artifact_id || ref.source_call_id || '').trim();
+      const mediaHtml = ref.thumb
+        ? `<img src="${esc(ref.thumb)}" alt="${tag}">`
+        : `<div class="thumb-placeholder"><span class="spinner" style="width:14px;height:14px"></span></div>`;
+      tiles.push(`<div class="ref-tile" data-ref-thumb-key="${esc(rKey)}" data-ref-alt="${tag}">
+        ${mediaHtml}
         <span class="ref-tag-badge">${tag}</span>
         <button type="button" class="ref-del" data-del-ref="${i}" aria-label="移除 ${tag}">×</button>
       </div>`);
@@ -585,31 +800,67 @@ function syncStudioUI() {
     if ($('#mentionChips')) $('#mentionChips').innerHTML = '';
   }
 
-  const completedWorks = worksItems.filter(w => w.state === 'completed' && w.thumb_data_url);
+  const completedWorks = worksItems.filter(w => !w.gallery_hidden && w.state === 'completed');
   if ($('#historyDrawerGrid')) {
-    $('#historyDrawerGrid').innerHTML = completedWorks.length
-      ? completedWorks.slice(0, 24).map(w =>
-          `<div class="hist-pick" data-pick-work="${esc(w.call_id)}" title="${esc(w.prompt || w.task_id)}"><img src="${esc(w.thumb_data_url)}" alt="${esc(w.task_id)}"></div>`
-        ).join('')
+    const pickSlice = completedWorks.slice(0, 24);
+    $('#historyDrawerGrid').innerHTML = pickSlice.length
+      ? pickSlice.map(w => {
+          const tUrl = getWorkThumb(w);
+          const tKey = workThumbKey(w);
+          return `<div class="hist-pick" data-pick-work="${esc(w.call_id)}" data-thumb-key="${esc(tKey)}" title="${esc(w.prompt || w.task_id)}">${tUrl ? `<img src="${esc(tUrl)}" alt="${esc(w.task_id)}">` : `<div class="thumb-placeholder">…</div>`}</div>`;
+        }).join('')
       : `<div style="grid-column:1/-1;font-size:11px;color:var(--muted);padding:6px 0">暂无已出图作品可选</div>`;
+    if (isEdit && !$('#historyDrawer')?.hidden) enqueueThumbLoads(pickSlice);
   }
 
   const pVal = promptEl?.value || '';
   if ($('#promptCount')) $('#promptCount').textContent = `${pVal.length} / 16000`;
 }
 
+async function fetchStageCandidate(work, idx, thumb) {
+  const key = stageMediaKey(work.call_id, idx, thumb);
+  if (mediaCache.has(key)) return mediaCache.get(key);
+  const res = await call('POST', '/calls/media', {
+    call_id: work.call_id,
+    ...(idx === 0 && work.artifact_id ? { artifact_id: work.artifact_id } : {}),
+    kind: 'output',
+    idx,
+    thumb,
+  });
+  mediaCache.set(key, res);
+  if (idx === 0 && !thumb) mediaCache.set(work.call_id, res);
+  return res;
+}
+
+function updateDownloadLink(dlBtn, work, idx, res) {
+  if (!dlBtn || !res?.data_url) return;
+  const ext = res.mime_type === 'image/webp' ? 'webp' : res.mime_type === 'image/jpeg' ? 'jpg' : 'png';
+  dlBtn.href = res.data_url;
+  dlBtn.download = `apimart-${work.task_id}-${idx + 1}.${ext}`;
+  dlBtn.removeAttribute('aria-disabled');
+}
+
 async function ensureStageMedia(work) {
   const imgEl = $('#singleStageImg');
+  const quadBox = $('#quadBox');
   const phEl = $('#stagePlaceholder');
   const dlBtn = $('#downloadBtn');
   const contBtn = $('#continueEditBtn');
-  if (!imgEl || !phEl || !dlBtn || !contBtn) return;
+  const viewSwitch = $('#stageViewSwitch');
+  if (!imgEl || !quadBox || !phEl || !dlBtn || !contBtn) return;
+
+  if ($('#selCellNum')) $('#selCellNum').textContent = String(selectedCellIdx + 1);
+  if ($('#editCellNum')) $('#editCellNum').textContent = String(selectedCellIdx + 1);
+  $('#viewQuadBtn')?.classList.toggle('active', stageView === 'quad');
+  $('#viewSingleBtn')?.classList.toggle('active', stageView === 'single');
 
   if (!work) {
     imgEl.hidden = true;
+    quadBox.hidden = true;
     phEl.hidden = false;
+    if (viewSwitch) viewSwitch.hidden = true;
     phEl.innerHTML = `<p class="stage-empty-title">在左侧输入提示词即可开始创作</p>
-      <p class="stage-empty-sub">支持 Midjourney v9 / v8.2 / Niji 8，也可以从「我的作品」点击任意成片查看高清大图或继续编辑</p>`;
+      <p class="stage-empty-sub">支持 Midjourney v9 / v8.2 / Niji 8，产出的 4 宫格候选将在此处居中呈现</p>`;
     contBtn.disabled = true;
     dlBtn.setAttribute('aria-disabled', 'true');
     dlBtn.removeAttribute('href');
@@ -625,11 +876,18 @@ async function ensureStageMedia(work) {
 
   if (ACTIVE_STATES.has(work.state)) {
     imgEl.hidden = true;
+    quadBox.hidden = true;
     phEl.hidden = false;
+    if (viewSwitch) viewSwitch.hidden = true;
     phEl.innerHTML = `<div class="stage-spinner" aria-hidden="true"></div>
-      <p class="stage-empty-title">${esc(states[work.state] || '正在生成图像')}…</p>
-      <p class="stage-empty-sub">任务号 ${esc(work.task_id)} · 系统正每 3 秒自动同步生成进度，出图后将自动呈现高清成片</p>
-      <div class="stage-loading-frame" aria-hidden="true"></div>`;
+      <p class="stage-empty-title">${esc(states[work.state] || '正在生成 4 张候选图')}…</p>
+      <p class="stage-empty-sub">任务号 ${esc(work.task_id)} · 系统正每 3 秒自动同步生成进度，出图后将自动呈现候选成片</p>
+      <div class="stage-loading-grid" aria-hidden="true">
+        <div class="stage-loading-cell"></div>
+        <div class="stage-loading-cell"></div>
+        <div class="stage-loading-cell"></div>
+        <div class="stage-loading-cell"></div>
+      </div>`;
     contBtn.disabled = true;
     dlBtn.setAttribute('aria-disabled', 'true');
     dlBtn.removeAttribute('href');
@@ -639,7 +897,9 @@ async function ensureStageMedia(work) {
   if (FAILED_STATES.has(work.state)) {
     const errMsg = (typeof work.error === 'object' && work.error ? work.error.message : '') || reasons[work.reason_code] || '上游执行未完成';
     imgEl.hidden = true;
+    quadBox.hidden = true;
     phEl.hidden = false;
+    if (viewSwitch) viewSwitch.hidden = true;
     phEl.innerHTML = `<p class="stage-empty-title">任务未出图（${esc(states[work.state] || work.state)}）</p>
       <p class="stage-empty-sub">${esc(errMsg)}</p>`;
     contBtn.disabled = true;
@@ -648,47 +908,99 @@ async function ensureStageMedia(work) {
     return;
   }
 
+  const outCount = Math.max(1, Math.min(4, Number(work.output_count || 1)));
+  if (selectedCellIdx >= outCount) selectedCellIdx = 0;
+  if ($('#selCellNum')) $('#selCellNum').textContent = String(selectedCellIdx + 1);
+  if ($('#editCellNum')) $('#editCellNum').textContent = String(selectedCellIdx + 1);
+  if (viewSwitch) viewSwitch.hidden = outCount <= 1;
+  const effectiveView = outCount > 1 ? stageView : 'single';
+  $('#viewQuadBtn')?.classList.toggle('active', effectiveView === 'quad');
+  $('#viewSingleBtn')?.classList.toggle('active', effectiveView === 'single');
   contBtn.disabled = false;
-  const cached = mediaCache.get(work.call_id);
-  if (cached) {
+
+  const token = ++mediaLoadToken;
+  if (effectiveView === 'quad') {
+    imgEl.hidden = true;
     phEl.hidden = true;
-    imgEl.src = cached.data_url;
-    imgEl.hidden = false;
-    const ext = cached.mime_type === 'image/webp' ? 'webp' : cached.mime_type === 'image/jpeg' ? 'jpg' : 'png';
-    dlBtn.href = cached.data_url;
-    dlBtn.download = `apimart-${work.task_id}.${ext}`;
-    dlBtn.removeAttribute('aria-disabled');
+    quadBox.hidden = false;
+    const indices = Array.from({ length: outCount }, (_, i) => i);
+    quadBox.innerHTML = indices.map(i => {
+      const fullRes = mediaCache.get(stageMediaKey(work.call_id, i, false));
+      const thumbRes = mediaCache.get(stageMediaKey(work.call_id, i, true));
+      const src = fullRes?.data_url || thumbRes?.data_url || (i === 0 ? getWorkThumb(work) : '');
+      return `<div class="quad-cell ${i === selectedCellIdx ? 'active' : ''}" data-cell-idx="${i}">
+        ${src ? `<img src="${esc(src)}" alt="候选 #${i + 1}">` : `<span class="spinner" aria-hidden="true"></span>`}
+        <span class="quad-idx num">#${i + 1}</span>
+      </div>`;
+    }).join('');
+
+    const selFull = mediaCache.get(stageMediaKey(work.call_id, selectedCellIdx, false));
+    if (selFull) {
+      updateDownloadLink(dlBtn, work, selectedCellIdx, selFull);
+    } else {
+      dlBtn.setAttribute('aria-disabled', 'true');
+      dlBtn.removeAttribute('href');
+    }
+
+    await Promise.all(indices.map(async i => {
+      try {
+        const res = await fetchStageCandidate(work, i, true);
+        if (disposed || token !== mediaLoadToken) return;
+        const cell = quadBox.querySelector(`[data-cell-idx="${i}"]`);
+        if (cell && res?.data_url) {
+          cell.innerHTML = `<img src="${esc(res.data_url)}" alt="候选 #${i + 1}"><span class="quad-idx num">#${i + 1}</span>`;
+        }
+      } catch {
+        // Ignore individual cell fetch error
+      }
+    }));
+
+    if (disposed || token !== mediaLoadToken) return;
+    try {
+      const fullSel = await fetchStageCandidate(work, selectedCellIdx, false);
+      if (disposed || token !== mediaLoadToken) return;
+      updateDownloadLink(dlBtn, work, selectedCellIdx, fullSel);
+    } catch {
+      const fallback = mediaCache.get(stageMediaKey(work.call_id, selectedCellIdx, true))
+        || (selectedCellIdx === 0 && getWorkThumb(work) ? { data_url: getWorkThumb(work), mime_type: 'image/webp' } : null);
+      if (fallback) updateDownloadLink(dlBtn, work, selectedCellIdx, fallback);
+    }
     return;
   }
 
-  if (work.thumb_data_url) {
+  quadBox.hidden = true;
+  const cachedFull = mediaCache.get(stageMediaKey(work.call_id, selectedCellIdx, false));
+  if (cachedFull) {
     phEl.hidden = true;
-    imgEl.src = work.thumb_data_url;
+    imgEl.src = cachedFull.data_url;
+    imgEl.hidden = false;
+    updateDownloadLink(dlBtn, work, selectedCellIdx, cachedFull);
+    return;
+  }
+
+  const cachedThumb = mediaCache.get(stageMediaKey(work.call_id, selectedCellIdx, true))?.data_url
+    || (selectedCellIdx === 0 ? getWorkThumb(work) : '');
+  if (cachedThumb) {
+    phEl.hidden = true;
+    imgEl.src = cachedThumb;
     imgEl.hidden = false;
   } else {
     imgEl.hidden = true;
     phEl.hidden = false;
-    phEl.innerHTML = `<span class="spinner"></span><p class="stage-empty-sub">正在读取高清原图…</p>`;
+    phEl.innerHTML = `<span class="spinner"></span><p class="stage-empty-sub">正在读取候选 #${selectedCellIdx + 1} 高清原图…</p>`;
   }
 
-  const token = ++mediaLoadToken;
   try {
-    const res = await call('POST', '/calls/media', { call_id: work.call_id, kind: 'output', idx: 0 });
+    const res = await fetchStageCandidate(work, selectedCellIdx, false);
     if (disposed || token !== mediaLoadToken) return;
-    mediaCache.set(work.call_id, res);
     phEl.hidden = true;
     imgEl.src = res.data_url;
     imgEl.hidden = false;
-    const ext = res.mime_type === 'image/webp' ? 'webp' : res.mime_type === 'image/jpeg' ? 'jpg' : 'png';
-    dlBtn.href = res.data_url;
-    dlBtn.download = `apimart-${work.task_id}.${ext}`;
-    dlBtn.removeAttribute('aria-disabled');
+    updateDownloadLink(dlBtn, work, selectedCellIdx, res);
   } catch {
     if (disposed || token !== mediaLoadToken) return;
-    if (work.thumb_data_url) {
-      dlBtn.href = work.thumb_data_url;
-      dlBtn.download = `apimart-${work.task_id}.webp`;
-      dlBtn.removeAttribute('aria-disabled');
+    if (cachedThumb) {
+      updateDownloadLink(dlBtn, work, selectedCellIdx, { data_url: cachedThumb, mime_type: 'image/webp' });
     }
   }
 }
@@ -697,17 +1009,22 @@ function renderFilmstrip() {
   const strip = $('#filmstrip');
   if (!strip) return;
   const candidates = worksItems.filter(w =>
-    !w.gallery_hidden && ((w.state === 'completed' && Boolean(w.thumb_data_url)) || isRunningWork(w))
+    !w.gallery_hidden && (w.state === 'completed' || isRunningWork(w))
   ).slice(0, 16);
   if (!candidates.length) {
     strip.innerHTML = `<span style="font-size:11.5px;color:var(--muted)">暂无历史记录</span>`;
     return;
   }
-  strip.innerHTML = candidates.map(w => `
-    <div class="film-thumb ${w.call_id === activeWorkId ? 'active' : ''} ${isRunningWork(w) ? 'is-running' : ''}" data-film-id="${esc(w.call_id)}" title="${esc(w.prompt || w.task_id)}">
-      ${w.thumb_data_url ? `<img src="${esc(w.thumb_data_url)}" alt="${esc(w.task_id)}">` : `<span>${isRunningWork(w) ? '生成中' : esc(shortModel(w.model_id))}</span>`}
+  strip.innerHTML = candidates.map(w => {
+    const tUrl = getWorkThumb(w);
+    const tKey = workThumbKey(w);
+    return `
+    <div class="film-thumb ${w.call_id === activeWorkId ? 'active' : ''} ${isRunningWork(w) ? 'is-running' : ''}" data-film-id="${esc(w.call_id)}" data-thumb-key="${esc(tKey)}" title="${esc(w.prompt || w.task_id)}">
+      ${tUrl ? `<img src="${esc(tUrl)}" alt="${esc(w.task_id)}">` : `<span>${isRunningWork(w) ? '生成中' : esc(shortModel(w.model_id))}</span>`}
     </div>
-  `).join('');
+  `;
+  }).join('');
+  enqueueThumbLoads(candidates);
 }
 
 function renderStage() {
@@ -719,13 +1036,18 @@ function renderStage() {
 function hydrateWorkToStudio(work, forceEditWithOutput = false) {
   if (!work) return;
   activeWorkId = work.call_id;
+  selectedCellIdx = 0;
+  stageView = Number(work.output_count || 1) > 1 ? 'quad' : 'single';
   const p = work.params || {};
-  studioMode = forceEditWithOutput ? 'edit' : (work.operation === 'edit' ? 'edit' : 'generate');
+  studioMode = forceEditWithOutput ? 'edit' : workAction(work);
   selectedModel = work.model_id || 'midjourney-v8.2';
   if (studioMode === 'edit' && selectedModel === 'midjourney-v9') {
     selectedModel = 'midjourney-v8.2';
   }
   if (work.account_id) selectedAccountId = work.account_id;
+  if (work.project_id && $('#projectIdInput')) {
+    $('#projectIdInput').value = work.project_id;
+  }
   selectedRatio = p.aspect_ratio || '16:9';
   selectedSpeed = String(p.speed || 'fast').toLowerCase();
   if (!SPEED_COSTS[selectedSpeed]) selectedSpeed = 'fast';
@@ -744,9 +1066,11 @@ function hydrateWorkToStudio(work, forceEditWithOutput = false) {
 
   showSubmitFeedback('');
   if (forceEditWithOutput) {
-    studioRefs = work.thumb_data_url
-      ? [{ source_call_id: work.call_id, thumb: work.thumb_data_url }]
-      : [];
+    studioRefs = (work.artifact_id || work.call_id) ? [makeWorkRef(work)] : [];
+  } else if (studioMode === 'edit' && (p.source_artifact_id || (Array.isArray(p.reference_artifact_ids) && p.reference_artifact_ids.length))) {
+    const aids = [p.source_artifact_id, ...(p.reference_artifact_ids || [])].filter(Boolean).slice(0, 4);
+    studioRefs = aids.map(aid => ({ artifact_id: aid, thumb: thumbCache.get(aid) || '' }));
+    aids.forEach(aid => enqueueArtifactThumb(aid));
   } else if (studioMode === 'edit' && Array.isArray(work.input_thumbs) && work.input_thumbs.length) {
     studioRefs = work.input_thumbs.slice(0, 4).map(u => ({ data_url: u, thumb: u }));
   } else {
@@ -815,9 +1139,24 @@ async function uploadReferenceFiles(files) {
   try {
     for (const file of list.slice(0, remaining)) {
       const dataUrl = await compressImageFile(file);
-      const staged = await call('POST', '/calls/inputs', { data_url: dataUrl });
+      const pid = currentProjectId();
+      const staged = await call('POST', '/calls/inputs', {
+        data_url: dataUrl,
+        filename: file.name || 'reference.webp',
+        ...(pid ? { project_id: pid } : {}),
+      });
+      if (staged.project_id && !defaultProjectId) {
+        syncProjectIdFromData({ default_project_id: staged.project_id });
+      }
+      if (staged.artifact_id && staged.thumb_data_url) {
+        thumbCache.set(staged.artifact_id, staged.thumb_data_url);
+      }
       if (studioRefs.length < 4) {
-        studioRefs.push({ input_id: staged.input_id, thumb: staged.thumb_data_url });
+        studioRefs.push({
+          ...(staged.artifact_id ? { artifact_id: staged.artifact_id } : {}),
+          input_id: staged.input_id,
+          thumb: staged.thumb_data_url,
+        });
       }
     }
     notice('');
@@ -873,17 +1212,21 @@ async function submitStudioGeneration() {
 
   const inputs = studioMode === 'edit'
     ? studioRefs.slice(0, 4).map(r => {
+        if (r.output_idx != null && r.source_call_id) return { source_call_id: r.source_call_id, output_idx: r.output_idx };
+        if (r.artifact_id) return { artifact_id: r.artifact_id };
         if (r.input_id) return { input_id: r.input_id };
         if (r.source_call_id) return { source_call_id: r.source_call_id };
         return { data_url: r.data_url || r.thumb };
       })
     : [];
+  const pid = currentProjectId();
 
   submittingStudio = true;
   syncStudioUI();
   try {
     const res = await call('POST', '/calls/submit', {
       operation_id: crypto.randomUUID(),
+      ...(pid ? { project_id: pid } : {}),
       account_id: selectedAccountId || null,
       model_id: selectedModel,
       action: studioMode,
@@ -893,17 +1236,22 @@ async function submitStudioGeneration() {
     });
     notice('');
     activeWorkId = res.call_id;
+    selectedCellIdx = 0;
+    stageView = 'quad';
     const optimistic = {
       call_id: res.call_id,
       task_id: res.task_id,
+      project_id: res.project_id || pid || defaultProjectId,
+      artifact_id: '',
       model_id: selectedModel,
-      operation: studioMode,
+      action: studioMode,
+      operation: studioMode === 'edit' ? 'image.edit' : 'image.generate',
       state: res.state || 'queued',
       prompt: promptText,
       params,
       source: 'studio_ui',
       thumb_data_url: null,
-      input_thumbs: studioMode === 'edit' ? studioRefs.map(r => r.thumb) : [],
+      input_thumbs: studioMode === 'edit' ? studioRefs.map(r => r.thumb).filter(Boolean) : [],
       gallery_hidden: false,
       cleanup_kind: '',
       budget: { amount: null, unit: 'USD' },
@@ -935,6 +1283,8 @@ function scheduleActivePoll() {
       const data = await call('POST', '/calls/search', { limit: 100, offset: 0, exclude_hidden: true });
       if (disposed) return;
       worksItems = data.items || [];
+      applyCachedThumbs(worksItems);
+      syncProjectIdFromData(data);
       renderWorks();
       if (activePage === 'studio') {
         syncStudioUI();
@@ -1054,6 +1404,8 @@ async function load() {
       accounts = accData.items.map(accountView);
       if (results[2].status === 'fulfilled') {
         worksItems = results[2].value.items || [];
+        applyCachedThumbs(worksItems);
+        syncProjectIdFromData(results[2].value);
       }
       renderManage();
       notice('');
@@ -1066,15 +1418,17 @@ async function load() {
       if (disposed || !visible || current !== generation) return;
       readFailures = 0;
       worksItems = results[0].value.items || [];
+      applyCachedThumbs(worksItems);
+      syncProjectIdFromData(results[0].value);
       if (results[1].status === 'fulfilled') {
         accounts = results[1].value.items.map(accountView);
       }
       if (!studioHydratedOnce && worksItems.length) {
         studioHydratedOnce = true;
-        const firstValid = worksItems.find(w => !w.gallery_hidden && ((w.state === 'completed' && w.thumb_data_url) || isRunningWork(w)));
+        const firstValid = worksItems.find(w => !w.gallery_hidden && (w.state === 'completed' || isRunningWork(w)));
         activeWorkId = firstValid ? firstValid.call_id : null;
       } else if (activeWorkId && !worksItems.some(w => w.call_id === activeWorkId)) {
-        const fallback = worksItems.find(w => !w.gallery_hidden && ((w.state === 'completed' && w.thumb_data_url) || isRunningWork(w)));
+        const fallback = worksItems.find(w => !w.gallery_hidden && (w.state === 'completed' || isRunningWork(w)));
         activeWorkId = fallback ? fallback.call_id : null;
       }
       render();
@@ -1363,6 +1717,15 @@ if (!sdk?.app?.request || !sdk?.navigation || !bridge) {
     if (e.target.id === 'edit-form') void save(e);
   }, { signal: events.signal });
 
+  document.addEventListener('dblclick', e => {
+    const cell = e.target.closest('[data-cell-idx]');
+    if (cell) {
+      selectedCellIdx = Number(cell.dataset.cellIdx);
+      stageView = 'single';
+      renderStage();
+    }
+  }, { signal: events.signal });
+
   document.addEventListener('paste', e => {
     if (disposed || !visible || activePage !== 'studio' || studioMode !== 'edit') return;
     const items = Array.from(e.clipboardData?.items || []);
@@ -1379,6 +1742,10 @@ if (!sdk?.app?.request || !sdk?.navigation || !bridge) {
       setWorksCleanNotice('');
       clearTimeout(worksSearchTimer);
       worksSearchTimer = setTimeout(renderWorks, 120);
+      return;
+    }
+    if (e.target.id === 'projectIdInput') {
+      projectIdTouched = true;
       return;
     }
     if (e.target.id === 'promptInput') {
@@ -1500,6 +1867,7 @@ if (!sdk?.app?.request || !sdk?.navigation || !bridge) {
     }
     if (e.target.closest('#worksReloadBtn')) {
       readFailures = 0;
+      thumbFailed.clear();
       setWorksCleanNotice('');
       await load();
       return;
@@ -1548,8 +1916,8 @@ if (!sdk?.app?.request || !sdk?.navigation || !bridge) {
       showSubmitFeedback('');
       studioMode = modeBtn.dataset.mode;
       if (studioMode === 'edit' && studioRefs.length === 0) {
-        const cur = worksItems.find(w => w.call_id === activeWorkId && w.state === 'completed' && w.thumb_data_url);
-        if (cur) studioRefs = [{ source_call_id: cur.call_id, thumb: cur.thumb_data_url }];
+        const cur = worksItems.find(w => w.call_id === activeWorkId && w.state === 'completed');
+        if (cur) studioRefs = [makeWorkRef(cur)];
       }
       syncStudioUI();
       return;
@@ -1584,7 +1952,13 @@ if (!sdk?.app?.request || !sdk?.navigation || !bridge) {
     }
     if (e.target.closest('#openHistoryDrawerBtn')) {
       const d = $('#historyDrawer');
-      if (d) d.hidden = !d.hidden;
+      if (d) {
+        d.hidden = !d.hidden;
+        if (!d.hidden) {
+          const completedWorks = worksItems.filter(w => !w.gallery_hidden && w.state === 'completed').slice(0, 24);
+          enqueueThumbLoads(completedWorks);
+        }
+      }
       resize();
       return;
     }
@@ -1601,8 +1975,8 @@ if (!sdk?.app?.request || !sdk?.navigation || !bridge) {
     const pickWork = e.target.closest('[data-pick-work]');
     if (pickWork && studioRefs.length < 4) {
       const w = worksItems.find(x => x.call_id === pickWork.dataset.pickWork);
-      if (w && w.thumb_data_url) {
-        studioRefs.push({ source_call_id: w.call_id, thumb: w.thumb_data_url });
+      if (w && w.state === 'completed') {
+        studioRefs.push(makeWorkRef(w));
         syncStudioUI();
       }
       return;
@@ -1627,15 +2001,27 @@ if (!sdk?.app?.request || !sdk?.navigation || !bridge) {
     }
 
     // Studio submit & stage actions & filmstrip
+    const cell = e.target.closest('[data-cell-idx]');
+    if (cell) {
+      selectedCellIdx = Number(cell.dataset.cellIdx);
+      renderStage();
+      return;
+    }
+    const sview = e.target.closest('[data-sview]');
+    if (sview) {
+      stageView = sview.dataset.sview;
+      renderStage();
+      return;
+    }
     if (e.target.closest('#submitBtn')) {
       await submitStudioGeneration();
       return;
     }
     if (e.target.closest('#continueEditBtn')) {
       const cur = worksItems.find(w => w.call_id === activeWorkId && w.state === 'completed');
-      if (cur && cur.thumb_data_url) {
+      if (cur) {
         studioMode = 'edit';
-        studioRefs = [{ source_call_id: cur.call_id, thumb: cur.thumb_data_url }];
+        studioRefs = [makeWorkRef(cur, selectedCellIdx)];
         syncStudioUI();
       }
       return;

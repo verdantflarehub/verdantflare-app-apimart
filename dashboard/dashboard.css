@@ -228,7 +228,7 @@ small, .muted { color: var(--muted); }
 html:not([data-theme="dark"]) .page-tab:not(.active) .tab-badge { background: var(--chip-bg); color: var(--ink); }
 
 /* ==================== SHARED CONTROLS ==================== */
-.btn, button:not(.page-tab):not(.rail-mode-tab):not(.text-action):not(.ref-tile):not(.ref-del):not(.mention-chip):not(.param-pill):not(.ratio-mini):not(.generate-cta):not(.sub-tab):not(.status-chip):not(.card-hover-edit):not(.submit-feedback-close):not(.submit-feedback-action) {
+.btn, button:not(.page-tab):not(.rail-mode-tab):not(.text-action):not(.ref-tile):not(.ref-del):not(.mention-chip):not(.param-pill):not(.ratio-mini):not(.generate-cta):not(.sub-tab):not(.status-chip):not(.card-hover-edit):not(.submit-feedback-close):not(.submit-feedback-action):not(.stage-view-btn) {
   height: 31px;
   padding: 0 12px;
   border-radius: 8px;
@@ -245,7 +245,7 @@ html:not([data-theme="dark"]) .page-tab:not(.active) .tab-badge { background: va
   transition: border-color 120ms ease, background-color 120ms ease;
 }
 
-.btn:hover, button:not(.page-tab):not(.rail-mode-tab):not(.text-action):not(.ref-tile):not(.ref-del):not(.mention-chip):not(.param-pill):not(.ratio-mini):not(.generate-cta):not(.sub-tab):not(.status-chip):not(.card-hover-edit):not(.submit-feedback-close):not(.submit-feedback-action):hover {
+.btn:hover, button:not(.page-tab):not(.rail-mode-tab):not(.text-action):not(.ref-tile):not(.ref-del):not(.mention-chip):not(.param-pill):not(.ratio-mini):not(.generate-cta):not(.sub-tab):not(.status-chip):not(.card-hover-edit):not(.submit-feedback-close):not(.submit-feedback-action):not(.stage-view-btn):hover {
   border-color: var(--line-strong);
   background: var(--panel-2);
 }
@@ -732,6 +732,7 @@ html[data-wujie="1"] .studio-workbench {
 .ratio-mini.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
 
 .adv-popover { display: flex; flex-direction: column; gap: 6px; padding-top: 6px; border-top: 1px solid var(--line); font-size: 11.5px; }
+.adv-more-fields { display: flex; flex-direction: column; gap: 6px; }
 .adv-grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
 .adv-grid-2-1 { display: grid; grid-template-columns: 2fr 1fr; gap: 6px; }
 .adv-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
@@ -918,6 +919,92 @@ html[data-wujie="1"] .studio-workbench {
   background: rgba(236, 242, 238, .1);
   border: 1px solid rgba(236, 242, 238, .14);
   animation: apimart-pulse 1.5s ease-in-out infinite;
+}
+.stage-loading-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  width: 176px;
+  margin-top: 10px;
+}
+.stage-loading-cell {
+  height: 44px;
+  border-radius: 7px;
+  background: rgba(236, 242, 238, .1);
+  border: 1px solid rgba(236, 242, 238, .14);
+  animation: apimart-pulse 1.5s ease-in-out infinite;
+}
+.stage-loading-cell:nth-child(2) { animation-delay: .2s; }
+.stage-loading-cell:nth-child(3) { animation-delay: .4s; }
+.stage-loading-cell:nth-child(4) { animation-delay: .6s; }
+
+.stage-view-switch {
+  display: inline-flex;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+}
+.stage-view-switch[hidden] { display: none; }
+.stage-view-btn {
+  height: 25px;
+  padding: 0 10px;
+  border-radius: 6px;
+  border: 0;
+  background: transparent;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  cursor: pointer;
+}
+.stage-view-btn.active {
+  background: var(--panel);
+  color: var(--ink);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .08);
+}
+
+.candidate-quad {
+  width: 100%;
+  height: 100%;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  grid-template-rows: 1fr 1fr;
+  gap: 10px;
+}
+.candidate-quad[hidden] { display: none; }
+.quad-cell {
+  position: relative;
+  border-radius: 9px;
+  overflow: hidden;
+  border: 2px solid rgba(255, 255, 255, .1);
+  background: rgba(0, 0, 0, .28);
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.quad-cell:hover { border-color: rgba(255, 255, 255, .36); }
+.quad-cell.active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+.quad-cell img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+.quad-idx {
+  position: absolute;
+  top: 7px;
+  left: 7px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, .64);
+  color: #f3f7f5;
+  font-size: 11px;
+  font-weight: 700;
 }
 
 .session-strip-bar {

@@ -116,6 +116,8 @@ class Calls:
                 db.execute("ALTER TABLE channel_calls ADD COLUMN source TEXT NOT NULL DEFAULT 'mcp'")
             if 'gallery_hidden' not in columns:
                 db.execute('ALTER TABLE channel_calls ADD COLUMN gallery_hidden INTEGER NOT NULL DEFAULT 0')
+            if 'output_count' not in columns:
+                db.execute('ALTER TABLE channel_calls ADD COLUMN output_count INTEGER NOT NULL DEFAULT 1')
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS channel_staged_inputs (
                   input_id TEXT PRIMARY KEY,
@@ -174,6 +176,12 @@ class Calls:
         except (ValueError, TypeError):
             input_thumbs = []
         gallery_hidden = bool(row.get('gallery_hidden'))
+        raw_out_count = row.get('output_count')
+        output_count = (
+            max(1, min(4, int(raw_out_count)))
+            if row['state'] == 'completed' and raw_out_count is not None
+            else (1 if row['state'] == 'completed' else 0)
+        )
         return {'schema_version': 1, 'call_id': row['id'], 'task_id': row['task_id'],
                 'account_id': row['account_id'], 'model_id': row['model_id'],
                 'account_name': row.get('account_name'), 'account_status': row.get('account_status'),
@@ -187,6 +195,7 @@ class Calls:
                 'params': params_obj,
                 'source': row.get('source') or 'mcp',
                 'thumb_data_url': row.get('thumb_data_url'),
+                'output_count': output_count,
                 'input_thumbs': input_thumbs,
                 'gallery_hidden': gallery_hidden,
                 'cleanup_kind': Calls.cleanup_kind(row),
