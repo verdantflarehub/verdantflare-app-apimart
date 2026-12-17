@@ -742,17 +742,18 @@ function mountStyleLibrary({ read, write, sync, fields, project, apiMart, active
       styles:d.studioMode === "edit" ? styles.map(r => ({...controlled(r),weight:r.weight})) : [],
       profile:v.profile || null, sref:v.sref || null, negative_prompt:v.negative_prompt,
       iw:d.studioMode === "edit" && iw.value !== "" ? Number(iw.value) : null, sw:Number(v.sw || 100),
-      stylize:Number(v.stylize || 0), chaos:Number(v.chaos || 0), weird:Number(v.weird || 0), seed };
+      stylize:Number(v.stylize || 100), chaos:Number(v.chaos || 0), weird:Number(v.weird || 0), seed };
   };
   function apply(item) {
     const d = read();
     const before = snapshot();
-    drafts[d.studioMode] = before;
+    const savedEdit = drafts.edit;
     if (item.kind === "profile" || item.kind === "sref") setValues({[item.kind]:item.code});
     if (item.kind === "image") {
       if (item.unavailable) throw Error("风格图已失权，请重新选择");
       if (styles.some(r => r.artifact_id === item.artifact_id)) throw Error("已添加这张风格图");
       if (styles.length >= 4) throw Error("风格图已满 4 张");
+      if (d.studioMode !== "edit") intent.value = "generate";
       styles.push({...controlled(item),weight:50});
       write({...d,studioMode:"edit"});
     }
@@ -761,6 +762,7 @@ function mountStyleLibrary({ read, write, sync, fields, project, apiMart, active
       const base = original() ? d.studioRefs.slice(0,1) : [];
       if (original() && !base.length && c.images.length) throw Error("请先选择底图，或切到参考生成");
       if (base.length + c.images.length > 4) throw Error("保留底图后最多 4 张，请调整组合");
+      if (d.studioMode !== "edit" && (c.images.length || c.styles.length)) intent.value = "generate";
       const refs = c.images.map(r => ({...r,artifactId:r.artifact_id,preview:thumb(r.artifact_id),thumb:thumb(r.artifact_id)}));
       write({selectedModel:c.model,selectedRatio:c.ar,selectedSpeed:c.speed,rawOn:c.raw,hdOn:c.hd,
         thinkingOn:c.thinking,studioMode:refs.length || c.styles.length ? "edit" : d.studioMode,
@@ -769,6 +771,10 @@ function mountStyleLibrary({ read, write, sync, fields, project, apiMart, active
       styles = c.styles;
       seed = c.seed;
       iw.value = c.iw ?? "";
+    }
+    if (d.studioMode !== read().studioMode) {
+      drafts[d.studioMode] = before;
+      before.savedEdit = savedEdit;
     }
     previous = before;
     dialog.close();
@@ -991,13 +997,14 @@ function mountStyleLibrary({ read, write, sync, fields, project, apiMart, active
   reuse("使用提示词", work => { el("promptInput").value = work.prompt || ""; });
   reuse("使用风格", work => {
     const p = work.params || {};
-    setValues({sref:Array.isArray(p.sref) ? p.sref.join(" ") : p.sref,sw:p.sw ?? 100,profile:p.personalize});
+    setValues({sref:Array.isArray(p.sref) ? p.sref.join(" ") : p.sref,sw:p.sw ?? "",profile:p.personalize});
     styles = [];
   });
   reuse("复用全部", work => hydrate(work));
   function stageChanged() { historyActions.hidden = !active(); }
   stageChanged();
   el("styleUndo").onclick = () => {
+    if ("savedEdit" in previous) drafts.edit = previous.savedEdit;
     resume(previous);
     previous = null;
     sync();
