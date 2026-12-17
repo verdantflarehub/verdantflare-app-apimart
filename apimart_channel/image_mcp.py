@@ -394,6 +394,7 @@ class ImageMCPClient:
             params_obj = {
                 'aspect_ratio': req_p.get('aspect_ratio') or local_params.get('aspect_ratio') or '1:1',
                 'speed': speed_val,
+                'selected_model': req_p.get('selected_model'),
                 'stylize': req_p.get('stylize'),
                 'chaos': req_p.get('chaos'),
                 'weird': req_p.get('weird'),
@@ -697,6 +698,7 @@ class ImageMCPClient:
         allowed_models: set[str],
     ) -> tuple[dict, int]:
         allowed_top = {
+            'selected_model',
             'operation_id',
             'project_id',
             'account_id',
@@ -738,6 +740,9 @@ class ImageMCPClient:
         if action == 'edit' and model_id == 'midjourney-v9':
             raise ImageMCPError('capability_not_supported', 400)
 
+        selected = raw.get('selected_model', model_id)
+        if selected != model_id and not (action == 'edit' and selected == 'midjourney-v9' and model_id == 'midjourney-v8.2'):
+            raise ImageMCPError('unsupported_parameter', 400)
         prompt = raw.get('prompt')
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 16000:
             raise ImageMCPError('invalid_prompt', 400)
@@ -939,6 +944,8 @@ class ImageMCPClient:
             if val is not None:
                 task_payload[key] = val
 
+        if 'selected_model' in raw:
+            task_payload['selected_model'] = selected
         ceiling = parsed_params.get('budget_limit')
         if ceiling in (None, ''):
             ceiling = raw.get('budget_limit')

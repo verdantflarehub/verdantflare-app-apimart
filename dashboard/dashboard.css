@@ -1469,3 +1469,35 @@ dialog .actions { justify-content: flex-end; margin-top: 16px; }
 @media (max-width: 560px) {
   .g-form-grid, .c-facts { grid-template-columns: 1fr; }
 }
+
+/* Midjourney workbench and private library */
+.vf-style [hidden], #modelSelect, #pillThinking[hidden] { display:none!important }
+.vf-style { min-width:0; padding:10px; font-size:13px }
+.vf-row,.vf-models { display:flex; align-items:center; flex-wrap:wrap; gap:6px; margin:6px 0 }
+.vf-models { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)) }
+.vf-style :is(input:not([type=checkbox]),select,button) { min-width:0;max-width:100%;font:inherit;color:inherit;background:color-mix(in srgb,currentColor 5%,transparent);border:1px solid color-mix(in srgb,currentColor 18%,transparent);border-radius:9px;padding:8px }
+.vf-style button { cursor:pointer }
+.vf-style button:hover,.vf-style button[aria-pressed=true],.vf-style button[type=submit] { color:#12352d;background:#a7f3d0;border-color:#69ceab }
+.vf-models button { font-weight:700; padding:9px 2px }
+.vf-models small { display:block;font-weight:400;font-size:11px;margin-top:3px }
+.vf-row input:not([type=checkbox]),.vf-row strong { flex:1;min-width:76px }
+.vf-style option { background:#20272c;color:white }
+#stylesDialog { box-sizing:border-box; width:min(640px,94vw);max-height:86dvh;overflow:auto;margin:auto;border:1px solid #455057;background:#161c20;color:#f1f5f5;border-radius:18px;padding:18px;box-shadow:0 15px 60px #0006 }
+#stylesDialog::backdrop { background:#070c11aa }
+#styleEditor { display:grid;gap:8px;padding-bottom:12px }
+#styleMessage,#routeHint { font-size:12px;line-height:1.6;overflow-wrap:anywhere }
+#styleMessage { color:#ffcd92;margin:8px 0 }
+#styleCards { display:grid;grid-template-columns:repeat(auto-fit,minmax(min(225px,100%),1fr));gap:10px }
+#styleCards article { padding:12px;background:#222b31;border-radius:12px;overflow-wrap:anywhere }
+#styleCards small { display:block;color:#b9c6ce;margin:6px 0 }
+#styleCards img { width:100%;height:100px;object-fit:cover;border-radius:8px }
+#promptInput { min-height:145px;resize:vertical }
+
+.rail-scroll > * { flex-shrink:0 }
+@media (max-width: 700px) {
+  html[data-wujie="1"] .studio-workbench, .studio-workbench { height:auto; grid-template-rows:minmax(610px,78dvh) minmax(520px,70dvh); overflow:visible }
+  html[data-wujie="1"] .app-header, .app-header { height:auto; flex-wrap:wrap; gap:6px; padding:8px }
+  .header-right { width:100%;flex-wrap:wrap }
+  .page-tab { white-space:nowrap }
+  .page-nav { max-width:100%;overflow-x:auto }
+}

@@ -86,13 +86,39 @@
 
         <div class="rail-scroll">
           <div class="model-card">
-            <div class="model-banner">
-              <div class="model-badge" id="bannerTitle">Midjourney v8.2 · APIMart</div>
-              <div class="model-desc" id="bannerDesc">按次积分高并发直连，支持 16000 字长提示词、--sref 风格参考与无队列极速成片</div>
-            </div>
-            <div class="model-meta-row">
+            <div class="vf-style">
+                <div class="vf-models" role="group" aria-label="选择模型">
+                  <button type="button" data-model="midjourney-v9">V9<small>智能创作</small></button>
+                  <button type="button" data-model="midjourney-v8.2">V8.2<small>精细编辑</small></button>
+                  <button type="button" data-model="midjourney-niji-8">Niji 8<small>动漫插画</small></button>
+                </div>
+                <div class="vf-row" id="editIntent" hidden>
+                  <select aria-label="编辑方式" id="editKind"><option value="generate">参考生成</option><option value="edit">修改原图 · 首张为底图</option></select>
+                  <input type="number" id="imageWeight" placeholder="IW 自动" aria-label="图片参考权重" min="0" max="3" step="0.01">
+                </div>
+                <div id="routeHint" role="status"></div>
+                <div class="vf-row"><button type="button" hidden id="styleOpen">风格库</button><button type="button" hidden id="styleUndo">撤销应用</button></div>
+                <div id="styleSlots"></div>
+                <dialog id="stylesDialog" aria-label="我的风格库">
+                  <div class="vf-row"><strong>我的风格库</strong><button type="button" id="styleNew">＋ 新建</button><button type="button" id="styleExit">关闭</button></div>
+                  <div class="vf-row"><input id="styleQuery" type="search" placeholder="搜索名称、代码或标签" maxlength="128"><select id="styleFilter" aria-label="类别"><option value="">全部</option><option value="profile">Profile</option><option value="sref">SREF</option><option value="image">风格图</option><option value="combo">组合</option></select><label><input id="styleStars" type="checkbox"> 收藏</label></div>
+                  <div role="status" id="styleMessage"></div>
+                  <form id="styleEditor" hidden>
+                    <div class="vf-row"><input id="styleName" required maxlength="80" placeholder="风格名称"><select aria-label="保存类型" id="styleKind"><option value="profile">Profile</option><option value="sref">SREF</option><option value="image">风格图</option><option value="combo">当前组合</option></select></div>
+                    <input id="styleCode" placeholder="单个代码，不含参数前缀">
+                    <select aria-label="选择风格图" id="styleImage"></select>
+                    <label id="replaceRecipe"><input type="checkbox" id="recipeCheck"> 用当前草稿更新组合参数</label>
+                    <input id="styleTags" placeholder="标签，用逗号分隔">
+                    <input id="styleNotes" placeholder="备注" maxlength="1000">
+                    <select aria-label="封面" id="styleCover"></select>
+                    <div class="vf-row"><button type="submit">保存</button><button id="styleCancel" type="button">取消</button></div>
+                  </form>
+                  <div id="styleCards"></div><button type="button" hidden id="styleMore">加载更多</button>
+                </dialog>
+              </div>
+              <div class="model-meta-row">
               <select id="modelSelect" class="model-select-inline" aria-label="选择模型">
-                <option value="midjourney-v8.2">Midjourney v8.2（默认）</option>
+                <option value="midjourney-v8.2">Midjourney v8.2</option>
                 <option value="midjourney-v9">Midjourney v9</option>
                 <option value="midjourney-niji-8">Midjourney Niji 8</option>
               </select>
