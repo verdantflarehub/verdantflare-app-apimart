@@ -42,6 +42,7 @@ def capabilities_document(models: set[str]) -> dict:
                 "weird": {"type": "integer", "minimum": 0, "maximum": 3000},
                 "seed": {"type": "integer", "minimum": 0, "maximum": 4294967295},
                 "negative_prompt": {"type": "string", "maxLength": 2000},
+                "style_references": {"type":"array","minItems":1,"maxItems":4,"items":{"type":"object","additionalProperties":False,"required":["artifact_id","weight"],"properties":{"artifact_id":{"type":"string","pattern":"^art-[0-9a-f]{16}$"},"weight":{"type":"integer","minimum":1,"maximum":100}}}},
                 "sref": {"type": "string"},
                 "iw": {"type": "number", "minimum": 0, "maximum": 2 if model_id == "midjourney-niji-8" else 3},
                 "sw": {"type": "integer", "minimum": 0, "maximum": 1000},

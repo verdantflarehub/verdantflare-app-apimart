@@ -768,7 +768,7 @@ function mountStyleLibrary({ read, write, sync, fields, project, apiMart, active
         thinkingOn:c.thinking,studioMode:refs.length || c.styles.length ? "edit" : d.studioMode,
         studioRefs:base.concat(refs)});
       setValues(c);
-      styles = c.styles;
+      styles = c.styles.map(r => ({...r}));
       seed = c.seed;
       iw.value = c.iw ?? "";
     }
@@ -1002,10 +1002,19 @@ function mountStyleLibrary({ read, write, sync, fields, project, apiMart, active
     }).className = "btn";
   }
   reuse("使用提示词", work => { el("promptInput").value = work.prompt || ""; });
+  function historyStyles(work) {
+    return (work.params?.style_references || []).map(r => ({...r,
+      source_project_id:r.source_project_id || work.project_id || work.call?.project_id || "",
+      unavailable:!r.artifact_id || !(r.source_project_id || work.project_id || work.call?.project_id)}));
+  }
   reuse("使用风格", work => {
     const p = work.params || {};
     setValues({sref:Array.isArray(p.sref) ? p.sref.join(" ") : p.sref,sw:p.sw ?? "",profile:p.personalize});
-    styles = [];
+    styles = historyStyles(work);
+    if (styles.length && read().studioMode !== "edit") {
+      intent.value = "generate";
+      write({...read(),studioMode:"edit"});
+    }
   });
   reuse("复用全部", work => hydrate(work));
   function stageChanged() { historyActions.hidden = !active(); }
@@ -1021,9 +1030,9 @@ function mountStyleLibrary({ read, write, sync, fields, project, apiMart, active
   });
   intent.onchange = sync;
   if (sdk?.app?.request) request("list",{limit:1}).then(() => { el("styleOpen").hidden = false; }).catch(() => {});
-  return { render, original, route, remember, switchMode, stageChanged, restore(edit,p={}) {
+  return { render, original, route, remember, switchMode, stageChanged, restore(edit,p={},work={}) {
     intent.value = edit ? "edit" : "generate";
-    styles = [];
+    styles = historyStyles({...work,params:p});
     iw.value = p.iw ?? "";
     seed = p.seed ?? null;
   }};
@@ -1397,7 +1406,8 @@ function hydrateWorkToStudio(work, forceEditWithOutput = false) {
   const p = work.params || {};
   studioMode = forceEditWithOutput ? 'edit' : workAction(work);
   selectedModel = work.model_id || 'midjourney-v8.2';
-  library.restore(studioMode === "edit",p);
+  library.restore(studioMode === "edit",p,work);
+  if (p.style_references?.length) studioMode = "edit";
   if (p.reference_artifact_ids?.length) studioMode = "edit";
   selectedModel = p.selected_model || selectedModel;
 

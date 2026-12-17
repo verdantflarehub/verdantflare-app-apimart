@@ -395,6 +395,7 @@ class ImageMCPClient:
                 'aspect_ratio': req_p.get('aspect_ratio') or local_params.get('aspect_ratio') or '1:1',
                 'speed': speed_val,
                 'selected_model': req_p.get('selected_model'),
+                'style_references': req_p.get('style_references') or [],
                 'stylize': req_p.get('stylize'),
                 'chaos': req_p.get('chaos'),
                 'weird': req_p.get('weird'),

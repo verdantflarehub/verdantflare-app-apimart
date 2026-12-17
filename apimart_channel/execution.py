@@ -241,7 +241,8 @@ def attach_style_urls(client, base, headers, value, body):
             response = client.post(base + '/uploads/images?retention_days=3', headers=headers,
                                    files={'file': file}, timeout=60, follow_redirects=False)
             response.raise_for_status()
-            url = response.json()['url']
+            body_json = response.json()
+            url = body_json.get('url') or _unwrap_data(body_json)['url'] if isinstance(body_json, dict) else None
             if (not isinstance(url, str) or not url.startswith('https://') or not urlsplit(url).hostname
                     or urlsplit(url).username or any(c.isspace() for c in url)):
                 raise ValueError()
@@ -601,7 +602,12 @@ class Execution:
             if self.transport is None and json.loads(row['proxy_json']) != {'mode': 'direct'}:
                 raise ProxyUnavailable()
             with self.transport(organization, json.loads(row['proxy_json'])) if self.transport else nullcontext(self.client) as client:
-                attach_style_urls(client, base, headers, value, arguments["json"])
+                try:
+                    attach_style_urls(client, base, headers, value, arguments["json"])
+                except UpstreamGenerationFailed:
+                    self.calls.rejected(row['id'], reason='style_upload_failed')
+                    self.calls.diagnosed(row['id'], 'prepare', 'style_upload_failed')
+                    return
                 resp = client.post(base + endpoint, headers=headers, timeout=60, follow_redirects=False, **arguments)
                 stage, status = 'response', resp.status_code
                 request_id = resp.headers.get('x-request-id')
