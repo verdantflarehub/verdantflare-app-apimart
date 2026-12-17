@@ -304,6 +304,7 @@ class APIMartChannelTests(unittest.TestCase):
                 'negative_prompt': 'blurry, extra fingers',
                 'sref': '1234567890',
                 'sw': 200,
+                'iw': 2.75,
                 'weird': 150,
                 'personalize': 'mood_xyz',
             },
@@ -318,6 +319,7 @@ class APIMartChannelTests(unittest.TestCase):
         self.assertEqual(self.last_post_body['negative_prompt'], 'blurry, extra fingers')
         self.assertEqual(self.last_post_body['sref'], '1234567890')
         self.assertEqual(self.last_post_body['sw'], 200)
+        self.assertEqual(self.last_post_body['iw'], 2.75)
         self.assertEqual(self.last_post_body['weird'], 150)
         self.assertEqual(self.last_post_body['personalize'], 'mood_xyz')
 

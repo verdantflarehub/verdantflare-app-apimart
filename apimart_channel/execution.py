@@ -125,11 +125,20 @@ def _aspect_ratio_from_size(size: str) -> str | None:
     return ratio if ratio in ASPECT_RATIOS else None
 
 
+def _image_weight(value, model=None):
+    if value is None:
+        return None
+    limit = 2 if model == 'midjourney-niji-8' else 3
+    if type(value) not in (int, float) or not 0 <= value <= limit:
+        raise ValueError('unsupported_parameter')
+    return value
+
+
 def payload(value):
     allowed_keys = {
         'prompt', 'action', 'aspect_ratio', 'size', 'speed', 'quality', 'images',
         'stylize', 'chaos', 'weird', 'seed', 'negative_prompt',
-        'sref', 'sw', 'cref', 'cw', 'personalize', 'hd', 'raw', 'thinking',
+        'sref', 'sw', 'iw', 'cref', 'cw', 'personalize', 'hd', 'raw', 'thinking',
         'upscale', 'upscale_index',
     }
     if not isinstance(value, dict) or set(value) - allowed_keys:
@@ -198,7 +207,7 @@ def payload(value):
     }
     for key, val in (
         ('stylize', stylize), ('chaos', chaos), ('weird', weird), ('seed', seed),
-        ('negative_prompt', negative_prompt), ('sref', sref), ('sw', sw),
+        ('negative_prompt', negative_prompt), ('sref', sref), ('sw', sw), ('iw', _image_weight(value.get('iw'))),
         ('cref', cref), ('cw', cw), ('personalize', personalize),
         ('hd', hd), ('raw', raw), ('thinking', thinking),
     ):
@@ -362,6 +371,7 @@ class Execution:
 
     def request(self, value, model):
         prompt = value['prompt']
+        _image_weight(value.get('iw'), model)
         is_edit = value['action'] == 'edit'
         if is_edit and model == 'midjourney-v9':
             raise ValueError('capability_not_supported')
@@ -390,7 +400,7 @@ class Execution:
                     body['version'] = 'niji 8'
                 else:
                     body['prompt'] = f'{prompt} --niji 8'
-        for key in ('stylize', 'chaos', 'weird', 'seed', 'negative_prompt', 'sref', 'sw', 'cref', 'personalize'):
+        for key in ('stylize', 'chaos', 'weird', 'seed', 'negative_prompt', 'sref', 'sw', 'iw', 'cref', 'personalize'):
             if value.get(key) is not None:
                 body[key] = value[key]
         for flag in ('hd', 'raw'):
@@ -516,6 +526,7 @@ class Execution:
         if model not in self.models or (is_edit_payload and model == 'midjourney-v9'):
             raise ValueError('capability_not_supported')
         value = payload(value)
+        _image_weight(value.get('iw'), model)
         if source == 'studio_ui':
             self.request(value, model)
         estimated = ESTIMATED_COST_USD.get(value['speed'], ESTIMATED_COST_USD['fast'])

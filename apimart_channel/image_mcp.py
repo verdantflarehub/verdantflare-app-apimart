@@ -22,6 +22,7 @@ from .execution import (
     _INLINE_DRAFT,
     _INLINE_STYLE_RAW,
     _INLINE_THINKING,
+    _image_weight,
     _optional_bool,
     _optional_https_url,
     _optional_int,
@@ -400,6 +401,7 @@ class ImageMCPClient:
                 'negative_prompt': req_p.get('negative_prompt'),
                 'sref': clean_sref,
                 'sw': req_p.get('sw'),
+                'iw': req_p.get('iw'),
                 'personalize': req_p.get('personalize'),
                 'raw': bool(req_p.get('raw')) if req_p.get('raw') is not None else bool(local_params.get('raw', False)),
                 'hd': bool(req_p.get('hd')) if req_p.get('hd') is not None else (
@@ -761,6 +763,7 @@ class ImageMCPClient:
             'seed',
             'sref',
             'sw',
+            'iw',
             'cref',
             'cw',
             'negative_prompt',
@@ -806,6 +809,7 @@ class ImageMCPClient:
             sref = _optional_sref(parsed_params.get('sref'))
             if isinstance(sref, list):
                 sref = ' '.join(sref)
+            iw = _image_weight(parsed_params.get('iw'), model_id)
             sw = _optional_int(parsed_params.get('sw'), 0, 1000)
             cref = _optional_https_url(parsed_params.get('cref'), 'cref')
             cw = _optional_int(parsed_params.get('cw'), 0, 100)
@@ -922,6 +926,7 @@ class ImageMCPClient:
             ('negative_prompt', negative_prompt),
             ('sref', sref),
             ('sw', sw),
+            ('iw', iw),
             ('cref', cref),
             ('cw', cw),
             ('personalize', personalize),

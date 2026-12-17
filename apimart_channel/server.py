@@ -152,7 +152,7 @@ class APIMart:
             raise APIError('invalid_payload', 400)
         allowed_params = {
             'project_id', 'aspect_ratio', 'speed', 'raw', 'hd', 'thinking',
-            'stylize', 'weird', 'chaos', 'seed', 'sref', 'sw',
+            'stylize', 'weird', 'chaos', 'seed', 'sref', 'sw', 'iw',
             'negative_prompt', 'personalize', 'budget_limit',
             'upscale', 'upscale_index',
         }

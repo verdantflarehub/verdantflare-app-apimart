@@ -14,7 +14,7 @@ from .store import Conflict, now
 
 SAFE_PARAM_KEYS = (
     'aspect_ratio', 'speed', 'raw', 'hd', 'thinking',
-    'stylize', 'weird', 'chaos', 'seed', 'sref', 'sw',
+    'stylize', 'weird', 'chaos', 'seed', 'sref', 'sw', 'iw',
     'negative_prompt', 'personalize', 'upscale', 'upscale_index',
 )
 
