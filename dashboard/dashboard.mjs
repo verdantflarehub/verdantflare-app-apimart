@@ -701,7 +701,7 @@ function renderAccountSelector() {
 
 
 // Private styles use Studio's session-bound SDK. No credentials or generated tasks here.
-function mountStyleLibrary({ read, write, sync, fields, project, apiMart }) {
+function mountStyleLibrary({ read, write, sync, fields, project, apiMart, active, hydrate }) {
   const el = id => document.getElementById(id);
   const dialog = el("stylesDialog");
   const editor = el("styleEditor");
@@ -746,7 +746,8 @@ function mountStyleLibrary({ read, write, sync, fields, project, apiMart }) {
   };
   function apply(item) {
     const d = read();
-    const before = structuredClone({ d, values:values(), styles, seed, iw:iw.value, intent:intent.value });
+    const before = snapshot();
+    drafts[d.studioMode] = before;
     if (item.kind === "profile" || item.kind === "sref") setValues({[item.kind]:item.code});
     if (item.kind === "image") {
       if (item.unavailable) throw Error("风格图已失权，请重新选择");
@@ -830,7 +831,6 @@ function mountStyleLibrary({ read, write, sync, fields, project, apiMart }) {
     if (isEdit) {
       if (d.studioRefs.some(r => r.unavailable || (r.source_project_id && r.source_project_id !== project())))
         throw Error("请移除缺失图片或切回来源项目");
-      if (d.studioRefs.length && d.studioRefs[0].unavailable) throw Error("请替换缺失底图");
       if (styles.length) throw Error("逐图权重待验证，请移除风格图后提交");
       if (iw.value !== "" || iw.validity.badInput) {
         if (!apiMart || !iw.checkValidity() || d.studioRefs.length <= Number(edit)) throw Error("当前渠道或图片参考不支持此 IW");
@@ -943,12 +943,62 @@ function mountStyleLibrary({ read, write, sync, fields, project, apiMart }) {
   el("styleCancel").onclick = () => { editor.hidden = true; };
   el("styleMore").onclick = guard(() => list(true));
   for (const id of ["styleFilter","styleStars","styleQuery"]) el(id).oninput = guard(() => list());
+  function snapshot() {
+    return structuredClone({d:read(), values:values(), styles, seed, iw:iw.value, intent:intent.value,
+      prompt:el("promptInput").value, project:el("projectIdInput")?.value});
+  }
+  function resume(draft) {
+    write(draft.d);
+    setValues(draft.values);
+    styles = draft.styles;
+    seed = draft.seed;
+    iw.value = draft.iw;
+    intent.value = draft.intent;
+    el("promptInput").value = draft.prompt;
+    if (el("projectIdInput")) el("projectIdInput").value = draft.project || "";
+  }
+  const drafts = {};
+  function switchMode(target) {
+    const current = read();
+    if (target === current.studioMode) return;
+    drafts[current.studioMode] = snapshot();
+    if (drafts[target]) resume(drafts[target]);
+    else {
+      write({...current,studioMode:target,selectedModel:"midjourney-v9",studioRefs:[],thinkingOn:false});
+      styles = [];
+      seed = null;
+      iw.value = "";
+      intent.value = "generate";
+    }
+    previous = null;
+  }
+  function remember() {
+    previous = snapshot();
+    drafts[previous.d.studioMode] = previous;
+  }
+  const historyActions = document.createElement("div");
+  historyActions.className = "vf-row";
+  document.querySelector(".stage-topbar").append(historyActions);
+  function reuse(label, fn) {
+    button(historyActions,label,() => {
+      const work = active();
+      if (!work) return;
+      remember();
+      fn(work);
+      sync();
+    }).className = "btn";
+  }
+  reuse("使用提示词", work => { el("promptInput").value = work.prompt || ""; });
+  reuse("使用风格", work => {
+    const p = work.params || {};
+    setValues({sref:Array.isArray(p.sref) ? p.sref.join(" ") : p.sref,sw:p.sw ?? 100,profile:p.personalize});
+    styles = [];
+  });
+  reuse("复用全部", work => hydrate(work));
+  function stageChanged() { historyActions.hidden = !active(); }
+  stageChanged();
   el("styleUndo").onclick = () => {
-    write(previous.d);
-    setValues(previous.values);
-    ({styles,seed} = previous);
-    iw.value = previous.iw;
-    intent.value = previous.intent;
+    resume(previous);
     previous = null;
     sync();
   };
@@ -957,9 +1007,8 @@ function mountStyleLibrary({ read, write, sync, fields, project, apiMart }) {
   });
   intent.onchange = sync;
   if (sdk?.app?.request) request("list",{limit:1}).then(() => { el("styleOpen").hidden = false; }).catch(() => {});
-  return { render, original, route, restore(edit,p={}) {
+  return { render, original, route, remember, switchMode, stageChanged, restore(edit,p={}) {
     intent.value = edit ? "edit" : "generate";
-    previous = null;
     styles = [];
     iw.value = p.iw ?? "";
     seed = p.seed ?? null;
@@ -967,6 +1016,7 @@ function mountStyleLibrary({ read, write, sync, fields, project, apiMart }) {
 }
 
 const library = mountStyleLibrary({
+  active: () => worksItems.find(w => w.call_id === activeWorkId), hydrate: hydrateWorkToStudio,
   read: () => ({studioMode,selectedModel,selectedRatio,selectedSpeed,rawOn,thinkingOn,studioRefs,hdOn}),
   write: d => { ( {studioMode,selectedModel,selectedRatio,selectedSpeed,rawOn,thinkingOn,studioRefs,hdOn} = d ); },
   project: currentProjectId,
@@ -1319,6 +1369,7 @@ function renderFilmstrip() {
 }
 
 function renderStage() {
+  library.stageChanged();
   const work = worksItems.find(w => w.call_id === activeWorkId) || null;
   renderFilmstrip();
   void ensureStageMedia(work);
@@ -1335,7 +1386,7 @@ function hydrateWorkToStudio(work, forceEditWithOutput = false) {
   library.restore(studioMode === "edit",p);
   if (p.reference_artifact_ids?.length) studioMode = "edit";
   selectedModel = p.selected_model || selectedModel;
-  if (work.account_id) selectedAccountId = work.account_id;
+
   if (work.project_id && $('#projectIdInput')) {
     $('#projectIdInput').value = work.project_id;
   }
@@ -2204,6 +2255,7 @@ if (!sdk?.app?.request || !sdk?.navigation || !bridge) {
       e.stopPropagation();
       const w = worksItems.find(x => x.call_id === editWorkBtn.dataset.workEdit);
       if (w) {
+        library.remember();
         hydrateWorkToStudio(w, true);
         await switchPage('studio');
       }
@@ -2215,7 +2267,7 @@ if (!sdk?.app?.request || !sdk?.navigation || !bridge) {
     if (openWorkCard) {
       const w = worksItems.find(x => x.call_id === openWorkCard.dataset.workOpen);
       if (w) {
-        { activeWorkId = w.call_id; selectedCellIdx = 0; syncStudioUI(); }
+        { activeWorkId = w.call_id; selectedCellIdx = 0; renderStage(); }
         await switchPage('studio');
       }
       return;
@@ -2230,7 +2282,7 @@ if (!sdk?.app?.request || !sdk?.navigation || !bridge) {
     const modeBtn = e.target.closest('[data-mode]');
     if (modeBtn) {
       showSubmitFeedback('');
-      studioMode = modeBtn.dataset.mode;
+      library.switchMode(modeBtn.dataset.mode);
       syncStudioUI();
       return;
     }
@@ -2347,6 +2399,7 @@ if (!sdk?.app?.request || !sdk?.navigation || !bridge) {
     if (e.target.closest('#continueEditBtn')) {
       const cur = worksItems.find(w => w.call_id === activeWorkId && w.state === 'completed');
       if (cur) {
+        library.remember();
         studioMode = 'edit';
         library.restore(true);
         studioRefs = [makeWorkRef(cur, selectedCellIdx)];
@@ -2357,7 +2410,7 @@ if (!sdk?.app?.request || !sdk?.navigation || !bridge) {
     const film = e.target.closest('[data-film-id]');
     if (film) {
       const w = worksItems.find(x => x.call_id === film.dataset.filmId);
-      if (w) { activeWorkId = w.call_id; selectedCellIdx = 0; syncStudioUI(); }
+      if (w) { activeWorkId = w.call_id; selectedCellIdx = 0; renderStage(); }
       return;
     }
 

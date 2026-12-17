@@ -1501,3 +1501,5 @@ dialog .actions { justify-content: flex-end; margin-top: 16px; }
   .page-tab { white-space:nowrap }
   .page-nav { max-width:100%;overflow-x:auto }
 }
+
+.stage-topbar .vf-row[hidden] { display:none }
