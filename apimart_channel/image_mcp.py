@@ -766,6 +766,7 @@ class ImageMCPClient:
             'weird',
             'chaos',
             'seed',
+            'style_references',
             'sref',
             'sw',
             'iw',
@@ -785,7 +786,7 @@ class ImageMCPClient:
         for key, val in params.items():
             if val is None or val == '':
                 continue
-            if key == 'sw' and not params.get('sref') and '--sref' not in prompt:
+            if key == 'sw' and not params.get('style_references') and not params.get('sref') and '--sref' not in prompt:
                 continue
             if key in int_fields and isinstance(val, str):
                 stripped = val.strip()
@@ -929,6 +930,7 @@ class ImageMCPClient:
             ('weird', weird),
             ('seed', seed),
             ('negative_prompt', negative_prompt),
+            ('style_references', parsed_params.get('style_references')),
             ('sref', sref),
             ('sw', sw),
             ('iw', iw),

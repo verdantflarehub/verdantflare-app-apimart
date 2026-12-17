@@ -136,7 +136,7 @@ def _image_weight(value, model=None):
 
 def payload(value):
     allowed_keys = {
-        'prompt', 'action', 'aspect_ratio', 'size', 'speed', 'quality', 'images',
+        'prompt', 'action', 'aspect_ratio', 'size', 'speed', 'quality', 'images', 'style_images',
         'stylize', 'chaos', 'weird', 'seed', 'negative_prompt',
         'sref', 'sw', 'iw', 'cref', 'cw', 'personalize', 'hd', 'raw', 'thinking',
         'upscale', 'upscale_index',
@@ -196,6 +196,16 @@ def payload(value):
         result = image(item, source=True)
         return {key: result[key] for key in ('mime_type', 'data')}
 
+    styles = value.get('style_images', [])
+    if not isinstance(styles, list) or len(styles) > 4:
+        raise ValueError('invalid_style_references')
+    checked_styles = []
+    for ref in styles:
+        if (not isinstance(ref, dict) or set(ref) != {'weight', 'mime_type', 'data'}
+                or type(ref['weight']) is not int or not 1 <= ref['weight'] <= 100):
+            raise ValueError('invalid_style_references')
+        checked_styles.append(dict(checked({'mime_type': ref['mime_type'], 'data': ref['data']}),
+                                   weight=ref['weight']))
     normalized = {
         'prompt': prompt.strip(),
         'action': action,
@@ -213,7 +223,32 @@ def payload(value):
     ):
         if val is not None:
             normalized[key] = val
+    if checked_styles:
+        normalized['style_images'] = checked_styles
     return normalized
+
+
+def attach_style_urls(client, base, headers, value, body):
+    styles = value.get('style_images')
+    if not styles:
+        return
+    existing = body.get('sref', [])
+    tokens = existing.split() if isinstance(existing, str) else list(existing)
+    for ref in styles:
+        mime = ref['mime_type']
+        file = ('style.' + mime.split('/')[1], base64.b64decode(ref['data'], validate=True), mime)
+        try:
+            response = client.post(base + '/uploads/images?retention_days=3', headers=headers,
+                                   files={'file': file}, timeout=60, follow_redirects=False)
+            response.raise_for_status()
+            url = response.json()['url']
+            if (not isinstance(url, str) or not url.startswith('https://') or not urlsplit(url).hostname
+                    or urlsplit(url).username or any(c.isspace() for c in url)):
+                raise ValueError()
+        except (httpx.HTTPError, ValueError, TypeError, KeyError):
+            raise UpstreamGenerationFailed('style_upload_failed') from None
+        tokens.append(f"{url}::{ref['weight']}")
+    body['sref'] = tokens
 
 
 class UpstreamGenerationFailed(Exception):
@@ -566,6 +601,7 @@ class Execution:
             if self.transport is None and json.loads(row['proxy_json']) != {'mode': 'direct'}:
                 raise ProxyUnavailable()
             with self.transport(organization, json.loads(row['proxy_json'])) if self.transport else nullcontext(self.client) as client:
+                attach_style_urls(client, base, headers, value, arguments["json"])
                 resp = client.post(base + endpoint, headers=headers, timeout=60, follow_redirects=False, **arguments)
                 stage, status = 'response', resp.status_code
                 request_id = resp.headers.get('x-request-id')

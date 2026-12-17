@@ -803,7 +803,7 @@ function mountStyleLibrary({ read, write, sync, fields, project, apiMart, active
     el("routeHint").textContent = [
       edit && v9 ? "V9 → V8.2 Edit · Thinking 已关闭" : apiMart && v9 ? "APIMart V9 待验证，暂不可提交" : "",
       isEdit && missing ? "缺少参考图，请移除或替换" : "",
-      isEdit && styles.length ? "逐图权重待验证，可存组合，暂不可提交" : ""
+      isEdit && styles.length ? "风格参考 · 逐图权重提交，效果待上游验证" : ""
     ].filter(Boolean).join(" · ");
     const slots = el("styleSlots");
     slots.replaceChildren();
@@ -837,7 +837,14 @@ function mountStyleLibrary({ read, write, sync, fields, project, apiMart, active
     if (isEdit) {
       if (d.studioRefs.some(r => r.unavailable || (r.source_project_id && r.source_project_id !== project())))
         throw Error("请移除缺失图片或切回来源项目");
-      if (styles.length) throw Error("逐图权重待验证，请移除风格图后提交");
+      if (styles.length) {
+        params.style_references = styles.map(r => {
+          const ref = controlled(r);
+          if (ref.source_project_id !== project()) throw Error("请切回风格图来源项目");
+          return {artifact_id:ref.artifact_id, weight:r.weight};
+        });
+        params.sw = Number(values().sw || 100);
+      }
       if (iw.value !== "" || iw.validity.badInput) {
         if (!apiMart || !iw.checkValidity() || d.studioRefs.length <= Number(edit)) throw Error("当前渠道或图片参考不支持此 IW");
         params.iw = Number(iw.value);
@@ -1535,7 +1542,7 @@ async function submitStudioGeneration() {
   let execution;
   try { execution = library.route(); }
   catch (error) { notice(error.message); showSubmitFeedback(error.message, "UNSUPPORTED_PARAMETER", true); return; }
-  if (studioMode === "edit" && studioRefs.length < 1) {
+  if (studioMode === "edit" && studioRefs.length < 1 && (execution.action === "edit" || !execution.params.style_references?.length)) {
     const msg = '编辑图像模式至少需要添加 1 张参考底图（可本地上传、粘贴图片或从我的作品选入）。';
     notice(msg);
     showSubmitFeedback(msg, '', false);

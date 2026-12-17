@@ -143,11 +143,11 @@ class APIMartChannelTests(unittest.TestCase):
         return acc_id
 
     def test_health_and_capabilities(self):
-        self.assertEqual(__version__, '0.1.18')
+        self.assertEqual(__version__, '0.1.19')
         h = self.mgmt.get('/health')
         self.assertEqual(h.status_code, 200)
         self.assertEqual(h.json()['service'], 'apimart-channel')
-        self.assertEqual(h.json()['version'], '0.1.18')
+        self.assertEqual(h.json()['version'], '0.1.19')
 
         caps = self.exec.get('/v1/capabilities', headers={
             'Authorization': f'Bearer {self.exec_token}',
@@ -157,7 +157,7 @@ class APIMartChannelTests(unittest.TestCase):
         body = caps.json()
         self.assertEqual(body['channel_id'], 'apimart')
         self.assertEqual(body['channel_name'], 'APIMart')
-        self.assertEqual(body['version'], '0.1.18')
+        self.assertEqual(body['version'], '0.1.19')
         models = {item['model_id'] for item in body['capabilities']}
         self.assertEqual(models, {'midjourney-v9', 'midjourney-v8.2', 'midjourney-niji-8'})
         v9_caps = [item for item in body['capabilities'] if item['model_id'] == 'midjourney-v9']
@@ -880,8 +880,8 @@ class APIMartChannelTests(unittest.TestCase):
         out_dir = Path(self._tmp.name) / 'built-dashboard'
         decl = build_dashboard(source_dir, out_dir, __version__)
         self.assertEqual(decl['appId'], 'apimart')
-        self.assertEqual(decl['appVersion'], '0.1.18')
-        assets = DashboardAssets(out_dir, version='0.1.18')
+        self.assertEqual(decl['appVersion'], '0.1.19')
+        assets = DashboardAssets(out_dir, version='0.1.19')
         self.assertIn('index.html', assets.files)
 
         old_env = os.environ.get('APIMART_DASHBOARD_DIR')
@@ -891,7 +891,7 @@ class APIMartChannelTests(unittest.TestCase):
             auth_only = {'Authorization': f'Bearer {self.mgmt_token}'}
             d_resp = client.get('/internal/dashboard-declaration', headers=auth_only)
             self.assertEqual(d_resp.status_code, 200, d_resp.text)
-            self.assertEqual(d_resp.json()['appVersion'], '0.1.18')
+            self.assertEqual(d_resp.json()['appVersion'], '0.1.19')
 
             i_resp = client.get('/internal/dashboard-index', headers=auth_only)
             self.assertEqual(i_resp.status_code, 200, i_resp.text)
