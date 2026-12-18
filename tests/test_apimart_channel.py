@@ -142,12 +142,26 @@ class APIMartChannelTests(unittest.TestCase):
             self.assertEqual(ref.status_code, 200, ref.text)
         return acc_id
 
+    def test_failed_style_upload_releases_reservation(self):
+        self._create_default_account()
+        res = self.exec.post('/v1/calls', headers=self.exec_headers, json={
+            'idempotency_key': 'style-failure', 'task_id': 'style-failure',
+            'capability': 'image', 'model_id': 'midjourney-v8.2', 'budget_limit': '0.20',
+            'payload': {'prompt': 'cloud', 'style_images': [{
+                'mime_type': 'image/png', 'data': base64.b64encode(self.png).decode(), 'weight': 30}]}})
+        self.assertEqual(res.status_code, 200, res.text)
+        with Store(self.db_path, self.key).connect() as db:
+            row = db.execute('SELECT state, accepted, reservation_amount, diagnostic_code FROM channel_calls WHERE id=?',
+                             (res.json()['call_id'],)).fetchone()
+        self.assertEqual(tuple(row), ('rejected', 0, '0', 'style_upload_failed'))
+        self.assertIsNone(self.last_post_path)
+
     def test_health_and_capabilities(self):
-        self.assertEqual(__version__, '0.1.20')
+        self.assertEqual(__version__, '0.1.21')
         h = self.mgmt.get('/health')
         self.assertEqual(h.status_code, 200)
         self.assertEqual(h.json()['service'], 'apimart-channel')
-        self.assertEqual(h.json()['version'], '0.1.20')
+        self.assertEqual(h.json()['version'], '0.1.21')
 
         caps = self.exec.get('/v1/capabilities', headers={
             'Authorization': f'Bearer {self.exec_token}',
@@ -157,7 +171,7 @@ class APIMartChannelTests(unittest.TestCase):
         body = caps.json()
         self.assertEqual(body['channel_id'], 'apimart')
         self.assertEqual(body['channel_name'], 'APIMart')
-        self.assertEqual(body['version'], '0.1.20')
+        self.assertEqual(body['version'], '0.1.21')
         models = {item['model_id'] for item in body['capabilities']}
         self.assertEqual(models, {'midjourney-v9', 'midjourney-v8.2', 'midjourney-niji-8'})
         v9_caps = [item for item in body['capabilities'] if item['model_id'] == 'midjourney-v9']
@@ -880,8 +894,8 @@ class APIMartChannelTests(unittest.TestCase):
         out_dir = Path(self._tmp.name) / 'built-dashboard'
         decl = build_dashboard(source_dir, out_dir, __version__)
         self.assertEqual(decl['appId'], 'apimart')
-        self.assertEqual(decl['appVersion'], '0.1.20')
-        assets = DashboardAssets(out_dir, version='0.1.20')
+        self.assertEqual(decl['appVersion'], '0.1.21')
+        assets = DashboardAssets(out_dir, version='0.1.21')
         self.assertIn('index.html', assets.files)
 
         old_env = os.environ.get('APIMART_DASHBOARD_DIR')
@@ -891,7 +905,7 @@ class APIMartChannelTests(unittest.TestCase):
             auth_only = {'Authorization': f'Bearer {self.mgmt_token}'}
             d_resp = client.get('/internal/dashboard-declaration', headers=auth_only)
             self.assertEqual(d_resp.status_code, 200, d_resp.text)
-            self.assertEqual(d_resp.json()['appVersion'], '0.1.20')
+            self.assertEqual(d_resp.json()['appVersion'], '0.1.21')
 
             i_resp = client.get('/internal/dashboard-index', headers=auth_only)
             self.assertEqual(i_resp.status_code, 200, i_resp.text)

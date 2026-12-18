@@ -481,7 +481,7 @@ class Calls:
         if stage not in {'prepare', 'transport', 'response', 'decode', 'poll'} or code not in {
                 'request_preparation_failed', 'proxy_unavailable', 'upstream_timeout',
                 'upstream_transport_error', 'upstream_http_error', 'invalid_image_response',
-                'missing_task_id'}:
+                'missing_task_id', 'style_upload_failed'}:
             raise ValueError('invalid_diagnostic')
         if status is not None and (type(status) is not int or not 100 <= status <= 599):
             raise ValueError('invalid_diagnostic_status')
