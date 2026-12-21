@@ -229,11 +229,11 @@ class Calls:
                              (organization, ident)).fetchone()
             if row is None:
                 row = db.execute(
-                    'SELECT * FROM channel_calls WHERE organization_id=? AND task_id=? '
+                    "SELECT * FROM channel_calls WHERE organization_id=? AND task_id=? AND caller_id!='video-mcp' "
                     'ORDER BY created_at DESC, id LIMIT 1',
                     (organization, ident),
                 ).fetchone()
-        if row is None:
+        if row is None or row['caller_id'] == 'video-mcp':
             raise KeyError('call_not_found')
         return dict(row)
 
@@ -299,7 +299,7 @@ class Calls:
                 raise ValueError('invalid_date_filter') from None
         if all(bounds) and bounds[0] >= bounds[1]:
             raise ValueError('invalid_date_range')
-        where, values = ['c.organization_id=?'], [organization]
+        where, values = ['c.organization_id=?', "c.caller_id!='video-mcp'"], [organization]
         if exclude_hidden:
             where.append('COALESCE(c.gallery_hidden, 0)=0')
         if account:
@@ -377,7 +377,7 @@ class Calls:
     search = list
 
     def reserve(self, organization, caller, operation, task, model, payload, account_id, ceiling, *,
-                action="generate", source="mcp", initial_state="acceptance_unknown"):
+                action="generate", source="mcp", initial_state="acceptance_unknown", video_scope=None):
         if action not in {'generate', 'edit'}:
             raise ValueError('invalid_operation')
         if source not in {'mcp', 'studio_ui'} or initial_state not in {'acceptance_unknown', 'queued'}:
@@ -449,6 +449,12 @@ class Calls:
             account_reg = json.loads(account['registration_json']) if account['registration_json'] else {}
             raw_limit = account_reg.get('concurrent_limit')
             concurrent_limit = int(raw_limit) if isinstance(raw_limit, (int, str)) and str(raw_limit).isdigit() and 1 <= int(raw_limit) <= 20 else 4
+            if video_scope:
+                active = db.execute("SELECT COUNT(*) FROM channel_calls WHERE organization_id=? AND "
+                                    "account_id=? AND state IN ('acceptance_unknown','queued','in_queue','in_progress')",
+                                    (organization, account['id'])).fetchone()[0]
+                if active >= concurrent_limit:
+                    raise Conflict('concurrency_limit')
             call_id, timestamp = str(uuid.uuid4()), now()
             db.execute('''INSERT INTO channel_calls
                 (id,organization_id,caller_id,operation_id,digest,task_id,account_id,credential_version,
@@ -459,6 +465,9 @@ class Calls:
                  account['credential_version'], account['quota_subject_id'], model, initial_state,
                  ceiling, timestamp, timestamp, account['api_url'], account['proxy_json'],
                  action, concurrent_limit, prompt_text, params_json, source, input_thumbs_json))
+            if video_scope:
+                db.execute('INSERT INTO video_receipts(call_id,project,rate_version) VALUES (?,?,?)',
+                           (call_id, *video_scope))
             return dict(db.execute('SELECT * FROM channel_calls WHERE id=?', (call_id,)).fetchone()), True
 
     def credential(self, row):

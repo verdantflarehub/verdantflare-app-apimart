@@ -18,10 +18,15 @@ def configured_publisher(env, store, version):
                             'http://apimart-channel.verdantflare-app.svc.cluster.local:8001')
     config = Config(endpoint, scope, env.get('ETCD_USERNAME', ''), env.get('ETCD_PASSWORD', ''),
                     execution_url=execution_url)
+    from .video import configured, directory
+    videos = []
+    if env.get('APIMART_VIDEO_EXECUTION_TOKEN'):
+        videos = [dict(capability_id=c['capability_id'], adapter_version='1', execution_state=c['execution_state'])
+                  for c in directory(configured(env))['capabilities']]
     return Publisher(config, store, version, [{
         'capability_id': capability, 'adapter_version': '1',
         'execution_state': 'enabled'}
-        for capability in ('image.generate', 'image.edit')])
+        for capability in ('image.generate', 'image.edit')] + videos)
 
 
 class PublicationLifetime:

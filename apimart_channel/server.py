@@ -609,12 +609,57 @@ def create_app(service=None, token=None):
         Route('/v1/accounts/{account_id:uuid}/credential', manage, methods=['PUT'])])
 
 
-def create_execution(service, token):
+def create_execution(service, token, *, video_env=None):
+    from .video import Video, identity, directory
+    env = os.environ if video_env is None else video_env
+    video_token = env.get('APIMART_VIDEO_EXECUTION_TOKEN', '')
+    video = None
+    if video_token:
+        if len(video_token) < 32 or video_token in (token, env.get('APIMART_MANAGEMENT_TOKEN')):
+            raise ValueError('independent_video_token_required')
+        video = Video(service, env)
+
+    async def dispatch_video(request):
+        if request.url.query or request.headers.getlist('x-caller-id') != ['video-mcp']:
+            raise APIError('forbidden', 403)
+        if request.url.path == '/v1/capabilities':
+            return response(directory(video.enabled))
+        def scoped(key):
+            values = request.headers.getlist(key)
+            if len(values) != 1 or not IDENTITY.fullmatch(values[0]):
+                raise APIError('invalid_identity', 403)
+            return values[0]
+        org, project = scoped('x-organization-id'), scoped('x-project-id')
+        if request.url.path in ('/v1/calls', '/v1/calls/preflight'):
+            if not service.accepting:
+                raise APIError('unavailable', 503)
+            value = await body(request, limit=512 * 1024)
+            return response(await run_in_threadpool(video.submit, org, project, value,
+                                                    request.url.path.endswith('/preflight')))
+        if 'operation_id' in request.path_params:
+            op = identity(request.path_params['operation_id'])
+            row = await run_in_threadpool(service.calls.by_operation, org, 'video-mcp', op)
+            return response(await run_in_threadpool(video.snapshot, org, project, row['call_id']))
+        if 'call_id' not in request.path_params:
+            raise APIError('forbidden', 403)
+        call = str(request.path_params['call_id'])
+        if request.url.path.endswith('/result'):
+            return await run_in_threadpool(video.original, org, project, call)
+        if request.url.path.endswith('/recover'):
+            return response(await run_in_threadpool(video.recover, org, project, call, await body(request)))
+        if request.url.path.endswith('/artifact-receipt'):
+            return response(await run_in_threadpool(video.acknowledge, org, project, call, await body(request)))
+        return response(await run_in_threadpool(video.poll, org, project, call))
+
     async def execute(request):
         try:
             authorization = request.headers.getlist('authorization')
+            if video and len(authorization) == 1 and hmac.compare_digest(authorization[0], 'Bearer ' + video_token):
+                return await dispatch_video(request)
             if len(token) < 32 or len(authorization) != 1 or not hmac.compare_digest(authorization[0], 'Bearer ' + token):
                 raise APIError('unauthorized', 401)
+            if request.url.path.endswith(('/artifact-receipt', '/recover', '/preflight')) or len(request.headers.getlist('x-caller-id')) != 1:
+                raise APIError('forbidden', 403)
             if request.url.path == '/v1/capabilities' and request.method == 'GET':
                 caller = request.headers.get('x-caller-id', '')
                 if caller != 'image-mcp':
@@ -675,6 +720,9 @@ def create_execution(service, token):
         Route('/v1/calls/by-idempotency/{operation_id}', execute),
         Route('/v1/calls/{call_id:uuid}', execute),
         Route('/v1/calls/{call_id:uuid}/result', execute),
+        Route('/v1/calls/preflight', execute, methods=['POST']),
+        Route('/v1/calls/{call_id:uuid}/recover', execute, methods=['POST']),
+        Route('/v1/calls/{call_id:uuid}/artifact-receipt', execute, methods=['POST']),
     ])
 
 
