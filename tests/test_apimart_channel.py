@@ -157,11 +157,11 @@ class APIMartChannelTests(unittest.TestCase):
         self.assertIsNone(self.last_post_path)
 
     def test_health_and_capabilities(self):
-        self.assertEqual(__version__, '0.1.21')
+        self.assertEqual(__version__, '0.1.22')
         h = self.mgmt.get('/health')
         self.assertEqual(h.status_code, 200)
         self.assertEqual(h.json()['service'], 'apimart-channel')
-        self.assertEqual(h.json()['version'], '0.1.21')
+        self.assertEqual(h.json()['version'], '0.1.22')
 
         caps = self.exec.get('/v1/capabilities', headers={
             'Authorization': f'Bearer {self.exec_token}',
@@ -171,7 +171,7 @@ class APIMartChannelTests(unittest.TestCase):
         body = caps.json()
         self.assertEqual(body['channel_id'], 'apimart')
         self.assertEqual(body['channel_name'], 'APIMart')
-        self.assertEqual(body['version'], '0.1.21')
+        self.assertEqual(body['version'], '0.1.22')
         models = {item['model_id'] for item in body['capabilities']}
         self.assertEqual(models, {'midjourney-v9', 'midjourney-v8.2', 'midjourney-niji-8'})
         v9_caps = [item for item in body['capabilities'] if item['model_id'] == 'midjourney-v9']
@@ -211,6 +211,8 @@ class APIMartChannelTests(unittest.TestCase):
         out = self.exec.get(f"/v1/calls/{call['call_id']}/result", headers=self.exec_headers)
         self.assertEqual(out.status_code, 200, out.text)
         self.assertEqual(out.json()['image']['mime_type'], 'image/png')
+        self.assertEqual(len(out.json()['images']), 1)
+        self.assertNotIn('images', out.json()['image'])
 
         # Niji 8 with reference image
         self.poll_count = 0
@@ -232,6 +234,73 @@ class APIMartChannelTests(unittest.TestCase):
         self.assertEqual(self.last_post_path, '/v1/midjourney/generations/edits')
         self.assertEqual(self.last_post_body['version'], 'niji 8')
         self.assertEqual(len(self.last_post_body['image_urls']), 1)
+
+    def test_midjourney_four_image_result_exposes_top_level_images(self):
+        four_pngs = [
+            _png_bytes((10, 20, 30)),
+            _png_bytes((40, 50, 60)),
+            _png_bytes((70, 80, 90)),
+            _png_bytes((100, 110, 120)),
+        ]
+        urls = [f'https://cdn.apimart.ai/output/mj_quad_{i}.png' for i in range(1, 5)]
+
+        def quad_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == '/v1/balance':
+                return httpx.Response(200, json={'success': True, 'remain_balance': 50.0, 'remain_credits': 500})
+            if request.url.path == '/v1/midjourney/generations/imagine' and request.method == 'POST':
+                return httpx.Response(200, json={'code': 200, 'data': [{'task_id': 'task_mj_quad', 'status': 'submitted'}]})
+            if request.url.path == '/v1/tasks/task_mj_quad' and request.method == 'GET':
+                return httpx.Response(200, json={
+                    'code': 200,
+                    'data': {
+                        'task_id': 'task_mj_quad',
+                        'status': 'completed',
+                        'result': {'images': [{'url': urls}]},
+                    },
+                })
+            for idx, url in enumerate(urls):
+                if str(request.url) == url:
+                    return httpx.Response(200, content=four_pngs[idx], headers={'content-type': 'image/png'})
+            return httpx.Response(404, json={'error': 'not_found'})
+
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        client = httpx.Client(transport=httpx.MockTransport(quad_handler))
+        self.addCleanup(client.close)
+        svc = APIMart(Store(str(Path(tmp_dir.name) / 'quad.sqlite3'), self.key), client=client, sleep_fn=lambda _: None, allow_local_submit_fallback=True)
+        mgmt = TestClient(create_app(svc, self.mgmt_token))
+        exec_cli = TestClient(create_execution(svc, self.exec_token))
+        created = mgmt.post('/v1/accounts', headers=self.mgmt_headers, json={
+            'operation_id': 'op-quad-acc',
+            'name': 'APIMart Quad',
+            'api_url': 'https://api.apimart.ai',
+            'api_key': 'sk-apimart-valid-1234567890',
+            'proxy': {'mode': 'direct'},
+            'default': True,
+        })
+        self.assertEqual(created.status_code, 201, created.text)
+        acc_id = created.json()['account_id']
+        self.assertEqual(mgmt.post(f'/v1/accounts/{acc_id}/refresh', headers=self.mgmt_headers).status_code, 200)
+
+        res = exec_cli.post('/v1/calls', headers=self.exec_headers, json={
+            'idempotency_key': 'idem-quad-1',
+            'task_id': 'task-quad-1',
+            'capability': 'image',
+            'model_id': 'midjourney-v8.2',
+            'budget_limit': '0.20',
+            'payload': {'prompt': 'four seasons landscape', 'aspect_ratio': '16:9', 'speed': 'fast'},
+        })
+        self.assertEqual(res.status_code, 200, res.text)
+        call = res.json()
+        self.assertEqual(call['state'], 'completed')
+
+        out = exec_cli.get(f"/v1/calls/{call['call_id']}/result", headers=self.exec_headers)
+        self.assertEqual(out.status_code, 200, out.text)
+        body = out.json()
+        self.assertEqual(len(body['images']), 4)
+        self.assertNotIn('images', body['image'])
+        self.assertEqual([base64.b64decode(item['data']) for item in body['images']], four_pngs)
+        self.assertEqual(base64.b64decode(body['image']['data']), four_pngs[0])
 
     def test_budget_and_unsupported_model_rejections(self):
         self._create_default_account()
@@ -894,8 +963,8 @@ class APIMartChannelTests(unittest.TestCase):
         out_dir = Path(self._tmp.name) / 'built-dashboard'
         decl = build_dashboard(source_dir, out_dir, __version__)
         self.assertEqual(decl['appId'], 'apimart')
-        self.assertEqual(decl['appVersion'], '0.1.21')
-        assets = DashboardAssets(out_dir, version='0.1.21')
+        self.assertEqual(decl['appVersion'], '0.1.22')
+        assets = DashboardAssets(out_dir, version='0.1.22')
         self.assertIn('index.html', assets.files)
 
         old_env = os.environ.get('APIMART_DASHBOARD_DIR')
@@ -905,7 +974,7 @@ class APIMartChannelTests(unittest.TestCase):
             auth_only = {'Authorization': f'Bearer {self.mgmt_token}'}
             d_resp = client.get('/internal/dashboard-declaration', headers=auth_only)
             self.assertEqual(d_resp.status_code, 200, d_resp.text)
-            self.assertEqual(d_resp.json()['appVersion'], '0.1.21')
+            self.assertEqual(d_resp.json()['appVersion'], '0.1.22')
 
             i_resp = client.get('/internal/dashboard-index', headers=auth_only)
             self.assertEqual(i_resp.status_code, 200, i_resp.text)

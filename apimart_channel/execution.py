@@ -709,7 +709,14 @@ class Execution:
             result = db.execute('SELECT ciphertext FROM channel_results WHERE call_id=?', (call_id,)).fetchone()
         if result is None:
             raise Conflict('result_not_available')
-        return {**self.calls.project(row), 'image': json.loads(self.calls.store.cipher.decrypt(result['ciphertext']))}
+        decoded = json.loads(self.calls.store.cipher.decrypt(result['ciphertext']))
+        images_out = _stored_images(decoded)
+        if images_out:
+            primary = images_out[0]
+        else:
+            primary = decoded
+            images_out = [decoded]
+        return {**self.calls.project(row), 'image': primary, 'images': images_out}
 
     def _probe_upstream_task(self, organization: str, row: dict, provider_task_id: str) -> tuple[str, dict | None]:
         if not _SAFE_PROVIDER_TASK_ID.fullmatch(provider_task_id):
