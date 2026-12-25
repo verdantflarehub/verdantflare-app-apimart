@@ -47,7 +47,7 @@ def timestamp(value):
 
 def registration(value):
     if not isinstance(value, dict) or set(value) - {'membership_tier', 'membership_expiry',
-            'observed_at', 'note', 'budget_limit', 'concurrent_limit'}:
+            'observed_at', 'note', 'concurrent_limit'}:
         raise ValueError('invalid_registration')
     result = dict(value)
     for field in ('membership_tier', 'note'):
@@ -78,8 +78,6 @@ def registration(value):
             raise ValueError('invalid_timestamp')
         if result['observed_at']:
             timestamp(result['observed_at'])
-    if result.get('budget_limit') is not None:
-        result['budget_limit'] = number(result['budget_limit'])
     return result
 
 

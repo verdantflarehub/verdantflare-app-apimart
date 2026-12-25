@@ -555,7 +555,7 @@ class Execution:
         bounded = encode_bounded_media(chosen)
         return {'schema_version': 1, 'call_id': row['id'], **bounded}
 
-    def prepare(self, organization, caller, operation, task, model, value, account, ceiling, *,
+    def prepare(self, organization, caller, operation, task, model, value, account, *,
                 source='mcp', initial_state='acceptance_unknown'):
         is_edit_payload = isinstance(value, dict) and value.get('action') == 'edit'
         model = model or ('midjourney-v8.2' if is_edit_payload else MODEL)
@@ -566,15 +566,8 @@ class Execution:
         if source == 'studio_ui':
             self.request(value, model)
         estimated = ESTIMATED_COST_USD.get(value['speed'], ESTIMATED_COST_USD['fast'])
-        if ceiling is not None:
-            try:
-                parsed_ceiling = Decimal(str(ceiling))
-            except (ValueError, TypeError, ArithmeticError):
-                raise ValueError('invalid_amount') from None
-            if parsed_ceiling < estimated:
-                raise Conflict('quota_exhausted')
         row, fresh = self.calls.reserve(
-            organization, caller, operation, task, model, value, account, ceiling,
+            organization, caller, operation, task, model, value, account, str(estimated),
             action=value['action'], source=source, initial_state=initial_state,
         )
         return row, fresh, value, model
@@ -664,9 +657,9 @@ class Execution:
             if async_mode:
                 self.finish(row['id'], None, reason_code='invalid_image_response', error_detail='上游图像下载或解码失败')
 
-    def submit(self, organization, caller, operation, task, model, value, account, ceiling):
+    def submit(self, organization, caller, operation, task, model, value, account):
         row, fresh, norm_value, resolved_model = self.prepare(
-            organization, caller, operation, task, model, value, account, ceiling,
+            organization, caller, operation, task, model, value, account,
             source='mcp', initial_state='acceptance_unknown',
         )
         if not fresh:

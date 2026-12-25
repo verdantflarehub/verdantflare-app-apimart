@@ -711,7 +711,6 @@ class ImageMCPClient:
             'inputs',
             'input_ids',
             'artifact_ids',
-            'budget_limit',
         }
         if not isinstance(raw, dict) or set(raw) - allowed_top:
             raise ImageMCPError('invalid_request', 400)
@@ -775,7 +774,6 @@ class ImageMCPClient:
             'cw',
             'negative_prompt',
             'personalize',
-            'budget_limit',
             'upscale',
             'upscale_index',
         }
@@ -949,11 +947,6 @@ class ImageMCPClient:
 
         if 'selected_model' in raw:
             task_payload['selected_model'] = selected
-        ceiling = parsed_params.get('budget_limit')
-        if ceiling in (None, ''):
-            ceiling = raw.get('budget_limit')
-        if ceiling not in (None, ''):
-            task_payload['budget_limit'] = str(ceiling).strip()
         if account_id:
             task_payload['channel_account_id'] = account_id
 

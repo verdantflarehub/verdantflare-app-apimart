@@ -22,7 +22,7 @@ from .capabilities import capabilities_document
 from .profile import origin, usage
 from .store import Store, Conflict
 from .calls import Calls
-from .execution import Execution
+from .execution import Execution, ESTIMATED_COST_USD
 from .image import parse_data_url
 from .image_mcp import ImageMCPClient, ImageMCPError, extract_identity_headers
 from .dashboard import DashboardAssets
@@ -99,7 +99,7 @@ class APIMart:
             raise APIError('channel_unavailable', 503)
         allowed_top = {
             'operation_id', 'project_id', 'account_id', 'model_id', 'action', 'mode',
-            'prompt', 'params', 'inputs', 'budget_limit',
+            'prompt', 'params', 'inputs',
         }
         if not isinstance(raw, dict) or set(raw) - allowed_top:
             raise APIError('invalid_request', 400)
@@ -153,18 +153,11 @@ class APIMart:
         allowed_params = {
             'project_id', 'aspect_ratio', 'speed', 'raw', 'hd', 'thinking',
             'stylize', 'weird', 'chaos', 'seed', 'sref', 'sw', 'iw',
-            'negative_prompt', 'personalize', 'budget_limit',
+            'negative_prompt', 'personalize',
             'upscale', 'upscale_index',
         }
         if set(params) - allowed_params:
             raise APIError('unsupported_parameter', 400)
-        ceiling = params.get('budget_limit')
-        if ceiling in (None, ''):
-            ceiling = raw.get('budget_limit')
-        if ceiling in (None, ''):
-            ceiling = '1.00'
-        else:
-            ceiling = str(ceiling).strip()
         exec_payload = {
             'prompt': raw.get('prompt'),
             'action': action,
@@ -172,7 +165,7 @@ class APIMart:
         }
         int_fields = {'stylize', 'weird', 'chaos', 'seed', 'sw', 'upscale_index'}
         for key, val in params.items():
-            if key in {'budget_limit', 'project_id'} or val is None or val == '':
+            if key == 'project_id' or val is None or val == '':
                 continue
             if key == 'sw' and not params.get('sref') and '--sref' not in str(raw.get('prompt') or ''):
                 continue
@@ -189,7 +182,7 @@ class APIMart:
         caller_id = f'studio:{actor}'
         return self.execution.prepare(
             organization, caller_id, operation_id, task_id, model_id,
-            exec_payload, account_id, ceiling,
+            exec_payload, account_id,
             source='studio_ui', initial_state='queued',
         )
 
@@ -461,6 +454,8 @@ def create_app(service=None, token=None):
                 return response(cleaned)
             if path == '/v1/calls/submit':
                 value = await body(request, limit=4 * 1024 * 1024)
+                if rejection := obsolete_limit(value):
+                    return rejection
                 if service.image_mcp.enabled:
                     if not service.accepting:
                         raise APIError('channel_unavailable', 503)
@@ -609,6 +604,19 @@ def create_app(service=None, token=None):
         Route('/v1/accounts/{account_id:uuid}/credential', manage, methods=['PUT'])])
 
 
+def obsolete_limit(value):
+    if not isinstance(value, dict):
+        raise APIError("invalid_request", 400)
+    for part in (value, value.get("params"), value.get("parameters"), value.get("payload")):
+        if isinstance(part, dict):
+            for key in ("budget_limit", "price_ceiling", "budget_unit", "budget_per_call",
+                        "total_budget", "points", "platform_points"):
+                if key in part:
+                    return response({"error": "unsupported_parameter", "field": key,
+                                     "message": "Update the client before submitting.",
+                                     "accepted": False, "state": "rejected", "schema_version": 1}, 422)
+
+
 def create_execution(service, token, *, video_env=None):
     from .video import Video, identity, directory
     env = os.environ if video_env is None else video_env
@@ -634,6 +642,8 @@ def create_execution(service, token, *, video_env=None):
             if not service.accepting:
                 raise APIError('unavailable', 503)
             value = await body(request, limit=512 * 1024)
+            if rejection := obsolete_limit(value):
+                return rejection
             return response(await run_in_threadpool(video.submit, org, project, value,
                                                     request.url.path.endswith('/preflight')))
         if 'operation_id' in request.path_params:
@@ -672,6 +682,21 @@ def create_execution(service, token, *, video_env=None):
             if not IDENTITY.fullmatch(org) or caller != 'image-mcp':
                 raise APIError('forbidden', 403)
             if request.method == 'POST':
+                if request.url.path == '/v1/budget':
+                    value = await body(request, limit=4096)
+                    if rejection := obsolete_limit(value):
+                        return rejection
+                    if set(value) - {'model_id', 'speed', 'count', 'action'}:
+                        raise ValueError('invalid_request')
+                    model, speed = value.get('model_id'), value.get('speed', 'fast')
+                    count, action = value.get('count', 1), value.get('action', 'generate')
+                    if (model not in service.execution.models or speed not in ESTIMATED_COST_USD
+                            or type(count) is not int or not 1 <= count <= 12
+                            or action not in ('generate', 'edit')
+                            or (action == 'edit' and model == 'midjourney-v9')):
+                        raise ValueError('invalid_request')
+                    return response({'unit': 'USD', 'amount': str(ESTIMATED_COST_USD[speed] * count),
+                                     'speed': speed, 'count': count})
                 if request.url.path == '/v1/calls/cleanup-unknown':
                     value = await body(request)
                     if set(value) - {'operation_ids'}:
@@ -685,7 +710,9 @@ def create_execution(service, token, *, video_env=None):
                     return response({'error': 'channel_unavailable', 'schema_version': 1,
                                      'accepted': False, 'state': 'rejected'}, 503)
                 value = await body(request, 64 * 1024 * 1024)
-                if set(value) - {'idempotency_key', 'task_id', 'model_id', 'capability', 'payload', 'account_id', 'budget_limit'}:
+                if rejection := obsolete_limit(value):
+                    return rejection
+                if set(value) - {'idempotency_key', 'task_id', 'model_id', 'capability', 'payload', 'account_id'}:
                     raise ValueError('invalid_request')
                 if value.get('capability') != 'image':
                     raise APIError('capability_not_supported')
@@ -697,7 +724,7 @@ def create_execution(service, token, *, video_env=None):
                     account = str(uuid.UUID(account))
                 return response(await run_in_threadpool(service.execution.submit, org, caller,
                     value['idempotency_key'], value['task_id'], value.get('model_id'), value.get('payload'),
-                    account, value.get('budget_limit')))
+                    account))
             if 'operation_id' in request.path_params:
                 return response(service.calls.by_operation(org, caller, request.path_params['operation_id']))
             call_id = str(request.path_params['call_id'])
@@ -714,6 +741,7 @@ def create_execution(service, token, *, video_env=None):
             return response({'error': 'invalid_request'}, 400)
 
     return Starlette(routes=[
+        Route('/v1/budget', execute, methods=['POST']),
         Route('/v1/capabilities', execute, methods=['GET']),
         Route('/v1/calls', execute, methods=['POST']),
         Route('/v1/calls/cleanup-unknown', execute, methods=['POST']),

@@ -376,21 +376,20 @@ class Calls:
 
     search = list
 
-    def reserve(self, organization, caller, operation, task, model, payload, account_id, ceiling, *,
+    def reserve(self, organization, caller, operation, task, model, payload, account_id, estimate, *,
                 action="generate", source="mcp", initial_state="acceptance_unknown", video_scope=None):
         if action not in {'generate', 'edit'}:
             raise ValueError('invalid_operation')
         if source not in {'mcp', 'studio_ui'} or initial_state not in {'acceptance_unknown', 'queued'}:
             raise ValueError('invalid_operation')
-        # A ceiling is a reservation, never a fabricated preflight estimate or settlement.
-        if ceiling is None:
-            raise Conflict('cost_unknown')
-        ceiling = amount(ceiling)
-        if Decimal(ceiling) <= 0:
-            raise Conflict('cost_unknown')
-        canonical = json.dumps([task, model, payload, account_id, ceiling, action],
-                               sort_keys=True, separators=(',', ':'), ensure_ascii=False)
-        digest = hashlib.sha256(canonical.encode()).hexdigest()
+        estimate = amount(estimate) if estimate is not None else None
+
+        def identity_digest(legacy=()):
+            canonical = json.dumps([task, model, payload, account_id, *legacy, action],
+                                   sort_keys=True, separators=(',', ':'), ensure_ascii=False)
+            return hashlib.sha256(canonical.encode()).hexdigest()
+
+        digest = identity_digest()
         prompt_text = str(payload.get('prompt') or '')[:16000] if isinstance(payload, dict) else ''
         params_json = json.dumps(
             sanitize_params_for_storage(payload if isinstance(payload, dict) else None),
@@ -410,7 +409,7 @@ class Calls:
             previous = db.execute('SELECT * FROM channel_calls WHERE organization_id=? AND caller_id=? AND operation_id=?',
                                   (organization, caller, operation)).fetchone()
             if previous:
-                if previous['digest'] != digest:
+                if previous['digest'] not in (digest, identity_digest((previous['reservation_amount'],))):
                     raise Conflict('idempotency_conflict')
                 return dict(previous), False
             if account_id:
@@ -427,8 +426,6 @@ class Calls:
             # All keys sharing a quota subject share the same locked accounting boundary.
             peers = db.execute('SELECT registration_json FROM channel_accounts WHERE organization_id=? AND quota_subject_id=?',
                                (organization, account['quota_subject_id'])).fetchall()
-            limits = [Decimal(data['budget_limit']) for peer in peers
-                      if (data := json.loads(peer['registration_json'])).get('budget_limit') is not None]
             daily_limits = [data['daily_limit'] for peer in peers
                             if (data := json.loads(peer['registration_json'])).get('daily_limit') is not None]
             if daily_limits:
@@ -437,15 +434,6 @@ class Calls:
                                    (organization, account['quota_subject_id'], datetime.now(UTC).date().isoformat())).fetchone()[0]
                 if count >= min(daily_limits):
                     raise Conflict('daily_limit_reached')
-            charges = db.execute('SELECT reservation_amount,settlement_amount,reservation_unknown FROM channel_calls '
-                                 'WHERE organization_id=? AND quota_subject_id=?',
-                                 (organization, account['quota_subject_id'])).fetchall()
-            if limits and any(row['reservation_unknown'] and row['settlement_amount'] is None for row in charges):
-                raise Conflict('historical_cost_unknown')
-            committed = sum((Decimal(row['settlement_amount']) if row['settlement_amount'] is not None
-                             else Decimal(row['reservation_amount']) for row in charges), Decimal(0))
-            if limits and committed + Decimal(ceiling) > min(limits):
-                raise Conflict('budget_exceeded')
             account_reg = json.loads(account['registration_json']) if account['registration_json'] else {}
             raw_limit = account_reg.get('concurrent_limit')
             concurrent_limit = int(raw_limit) if isinstance(raw_limit, (int, str)) and str(raw_limit).isdigit() and 1 <= int(raw_limit) <= 20 else 4
@@ -463,8 +451,10 @@ class Calls:
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)''',
                 (call_id, organization, caller, operation, digest, task, account['id'],
                  account['credential_version'], account['quota_subject_id'], model, initial_state,
-                 ceiling, timestamp, timestamp, account['api_url'], account['proxy_json'],
+                 estimate or '0', timestamp, timestamp, account['api_url'], account['proxy_json'],
                  action, concurrent_limit, prompt_text, params_json, source, input_thumbs_json))
+            if estimate is None:
+                db.execute('UPDATE channel_calls SET reservation_unknown=1 WHERE id=?', (call_id,))
             if video_scope:
                 db.execute('INSERT INTO video_receipts(call_id,project,rate_version) VALUES (?,?,?)',
                            (call_id, *video_scope))

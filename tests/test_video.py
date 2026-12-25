@@ -95,7 +95,7 @@ class VideoCalls(unittest.TestCase):
         self.headers = {"X-Caller-Id": "video-mcp", "X-Project-Id": "project",
                         "X-Organization-Id": base.org, "Authorization": "Bearer " + "v"*40}
         self.body = dict(model=MUSE, operation_id="op", task_id="task", account_id=account,
-                         price_ceiling=1, budget_limit="1", parameters=params())
+                         parameters=params())
 
     def handler(self, request):
         self.requests.append(request)
@@ -201,6 +201,16 @@ class VideoCalls(unittest.TestCase):
         self.assertEqual(self.requests, [])
 
     def test_no_price(self):
-        self.assertEqual(self.submit(price_ceiling=0.1).status_code, 409)
-        self.assertEqual(self.submit(parameters=params() | dict(duration_seconds=8)).status_code, 409)
+        for field in ("price_ceiling", "budget_limit"):
+            rejected = self.submit(**{field: 0.1})
+            self.assertEqual(rejected.status_code, 422)
+            self.assertEqual(rejected.json()["field"], field)
         self.assertFalse(self.requests)
+        value = {k: v for k, v in self.body.items() if k not in {"operation_id", "task_id"}}
+        value["parameters"] = params() | dict(duration_seconds=8)
+        quote = self.http.post("/v1/calls/preflight", headers=self.headers, json=value)
+        self.assertIsNone(quote.json()["estimate_usd"])
+        self.assertFalse(self.requests)
+        result = self.submit(parameters=value["parameters"])
+        self.assertIsNone(result.json()["estimate_usd"])
+        self.assertEqual(len(self.requests), 1)

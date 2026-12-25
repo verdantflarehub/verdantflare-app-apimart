@@ -110,7 +110,7 @@ class Video:
             yield client, origin(row["api_url"]), {"Authorization": "Bearer " + self.calls.credential(row)}
 
     def submit(self, org, project, value, preflight=False):
-        fields = {"account_id", "model", "parameters", "price_ceiling", "budget_limit"}
+        fields = {"account_id", "model", "parameters"}
         require(set(value) == (fields if preflight else fields | {"operation_id", "task_id"}))
         account = identity(value["account_id"])
         model = value["model"]
@@ -122,21 +122,14 @@ class Video:
             "source_video_task_id" in params) else None
         payload = wire(model, params, self.inputs, source, self.moderate)
         rate = self.rates.get(account, {}).get(quote_key(payload))
-        if not rate:
-            raise Conflict("cost_unknown")
-        price = amount(rate["usd"])
-        version = identity(rate["version"])
-        for field in ("price_ceiling", "budget_limit"):
-            if preflight and value[field] is None:
-                continue
-            if price > amount(value[field]):
-                raise Conflict("budget_exceeded")
+        price = str(amount(rate["usd"])) if rate else None
+        version = identity(rate["version"]) if rate else "unknown"
         if preflight:
             with self.store.connect() as db:
                 acc = Accounts.row(db, org, account)
                 if acc["status"] != "active" or acc["authorization_state"] != "active":
                     raise Conflict("account_unavailable")
-            return dict(model=model, route="apimart", status="validated", estimate_usd=str(price),
+            return dict(model=model, route="apimart", status="validated", estimate_usd=price,
                         rate_version=version, reserved=False)
         # Expiring signatures are transport data, not request identity.
         canonical = json.loads(json.dumps(params))
@@ -145,7 +138,7 @@ class Video:
                 ref.pop("url")
         row, fresh = self.calls.reserve(org, CALLER, identity(value["operation_id"]),
             identity(value["task_id"]), model, {"project": project, "parameters": canonical,
-            "rate_version": version, "moderate": self.moderate}, account, str(price),
+            "rate_version": version, "moderate": self.moderate}, account, price,
             video_scope=(project, version))
         if fresh:
             submitted = False
@@ -193,7 +186,7 @@ class Video:
     def snapshot(self, org, project, call):
         row, receipt = self.lookup(org, project, call)
         return dict(receipt, call_id=call, task_id=row["task_id"], model=row["model_id"],
-                    status=row["state"], accepted=row["accepted"], estimate_usd=row["reservation_amount"],
+                    status=row["state"], accepted=row["accepted"], estimate_usd=None if row["reservation_unknown"] else row["reservation_amount"],
                     settlement_usd=row["settlement_amount"], reason_code=row["reason_code"])
 
     def poll(self, org, project, call):

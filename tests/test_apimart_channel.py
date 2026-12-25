@@ -146,7 +146,7 @@ class APIMartChannelTests(unittest.TestCase):
         self._create_default_account()
         res = self.exec.post('/v1/calls', headers=self.exec_headers, json={
             'idempotency_key': 'style-failure', 'task_id': 'style-failure',
-            'capability': 'image', 'model_id': 'midjourney-v8.2', 'budget_limit': '0.20',
+            'capability': 'image', 'model_id': 'midjourney-v8.2',
             'payload': {'prompt': 'cloud', 'style_images': [{
                 'mime_type': 'image/png', 'data': base64.b64encode(self.png).decode(), 'weight': 30}]}})
         self.assertEqual(res.status_code, 200, res.text)
@@ -197,7 +197,6 @@ class APIMartChannelTests(unittest.TestCase):
             'task_id': 'task-v82-1',
             'capability': 'image',
             'model_id': 'midjourney-v8.2',
-            'budget_limit': '0.20',
             'payload': {'prompt': 'neon cyber alley', 'aspect_ratio': '16:9', 'speed': 'fast'},
         })
         self.assertEqual(res.status_code, 200, res.text)
@@ -222,7 +221,6 @@ class APIMartChannelTests(unittest.TestCase):
             'task_id': 'task-niji-1',
             'capability': 'image',
             'model_id': 'midjourney-niji-8',
-            'budget_limit': '0.20',
             'payload': {
                 'action': 'edit',
                 'prompt': 'anime swordsman in sakura wind',
@@ -287,7 +285,6 @@ class APIMartChannelTests(unittest.TestCase):
             'task_id': 'task-quad-1',
             'capability': 'image',
             'model_id': 'midjourney-v8.2',
-            'budget_limit': '0.20',
             'payload': {'prompt': 'four seasons landscape', 'aspect_ratio': '16:9', 'speed': 'fast'},
         })
         self.assertEqual(res.status_code, 200, res.text)
@@ -302,6 +299,34 @@ class APIMartChannelTests(unittest.TestCase):
         self.assertEqual([base64.b64decode(item['data']) for item in body['images']], four_pngs)
         self.assertEqual(base64.b64decode(body['image']['data']), four_pngs[0])
 
+    def test_legacy_digest_and_account_limit(self):
+        import hashlib
+        import json
+        self._create_default_account()
+        calls = self.service.calls
+        with calls.store.connect() as db:
+            db.execute("UPDATE channel_accounts SET registration_json=?",
+                       (json.dumps({"budget_limit": "0.001", "concurrent_limit": 2}),))
+        args = (self.org, "image-mcp", "op-legacy", "task-legacy", "midjourney-v8.2", {"prompt": "x"}, None)
+        row, fresh = calls.reserve(*args, "0.20")
+        self.assertTrue(fresh)
+        old = json.dumps([*args[3:], "0.20", "generate"], sort_keys=True, separators=(",", ":"))
+        with calls.store.connect() as db:
+            db.execute("UPDATE channel_calls SET digest=? WHERE id=?",
+                       (hashlib.sha256(old.encode()).hexdigest(), row["id"]))
+        previous, fresh = calls.reserve(*args, "0.056")
+        self.assertFalse(fresh)
+        self.assertEqual(row["id"], previous["id"])
+
+    def test_read_only_budget(self):
+        for speed, amount in [('relax', '0.082'), ('fast', '0.112'), ('turbo', '0.224')]:
+            reply = self.exec.post('/v1/budget', headers=self.exec_headers, json={
+                'model_id': 'midjourney-v8.2', 'speed': speed, 'count': 2})
+            self.assertEqual(reply.json(), dict(unit='USD', amount=amount, speed=speed, count=2))
+        self.assertEqual(self.exec.post('/v1/budget', json={}).status_code, 401)
+        with self.service.calls.store.connect() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM channel_calls').fetchone()[0], 0)
+
     def test_budget_and_unsupported_model_rejections(self):
         self._create_default_account()
         low = self.exec.post('/v1/calls', headers=self.exec_headers, json={
@@ -312,15 +337,14 @@ class APIMartChannelTests(unittest.TestCase):
             'budget_limit': '0.01',
             'payload': {'prompt': 'too cheap', 'speed': 'fast'},
         })
-        self.assertEqual(low.status_code, 409)
-        self.assertEqual(low.json()['error'], 'quota_exhausted')
+        self.assertEqual(low.status_code, 422)
+        self.assertEqual(low.json()['error'], 'unsupported_parameter')
 
         bad = self.exec.post('/v1/calls', headers=self.exec_headers, json={
             'idempotency_key': 'idem-bad-1',
             'task_id': 'task-bad-1',
             'capability': 'image',
             'model_id': 'unknown-model',
-            'budget_limit': '0.20',
             'payload': {'prompt': 'test'},
         })
         self.assertEqual(bad.status_code, 400)
@@ -333,7 +357,6 @@ class APIMartChannelTests(unittest.TestCase):
             'task_id': 'task-adv-1',
             'capability': 'image',
             'model_id': 'midjourney-v8.2',
-            'budget_limit': '0.20',
             'payload': {
                 'prompt': 'cinematic samurai portrait',
                 'aspect_ratio': '9:16',
@@ -372,7 +395,6 @@ class APIMartChannelTests(unittest.TestCase):
             'task_id': 'task-edit-v82-1',
             'capability': 'image',
             'model_id': 'midjourney-v8.2',
-            'budget_limit': '0.20',
             'payload': {
                 'action': 'edit',
                 'prompt': 'Keep character from first image in second image seaside background',
@@ -412,7 +434,6 @@ class APIMartChannelTests(unittest.TestCase):
             'task_id': 'task-edit-draft',
             'capability': 'image',
             'model_id': 'midjourney-v8.2',
-            'budget_limit': '0.20',
             'payload': {
                 'action': 'edit',
                 'prompt': 'change lighting --draft',
@@ -427,7 +448,6 @@ class APIMartChannelTests(unittest.TestCase):
             'task_id': 'task-v82-style-raw',
             'capability': 'image',
             'model_id': 'midjourney-v8.2',
-            'budget_limit': '0.20',
             'payload': {
                 'action': 'edit',
                 'prompt': 'cinematic portrait --style raw',
@@ -442,7 +462,6 @@ class APIMartChannelTests(unittest.TestCase):
             'task_id': 'task-niji-cref',
             'capability': 'image',
             'model_id': 'midjourney-niji-8',
-            'budget_limit': '0.20',
             'payload': {
                 'action': 'edit',
                 'prompt': 'anime hero',
@@ -460,7 +479,6 @@ class APIMartChannelTests(unittest.TestCase):
             'task_id': 'task-v9-t2i-1',
             'capability': 'image',
             'model_id': 'midjourney-v9',
-            'budget_limit': '0.20',
             'payload': {
                 'prompt': 'complex diagram of steampunk clockwork with brass labels',
                 'aspect_ratio': '16:9',
@@ -484,7 +502,6 @@ class APIMartChannelTests(unittest.TestCase):
             'idempotency_key': 'idem-default-v82',
             'task_id': 'task-default-v82',
             'capability': 'image',
-            'budget_limit': '0.20',
             'payload': {'prompt': 'sunset temple courtyard', 'aspect_ratio': '16:9', 'speed': 'fast'},
         })
         self.assertEqual(res_default.status_code, 200, res_default.text)
@@ -497,7 +514,6 @@ class APIMartChannelTests(unittest.TestCase):
             'task_id': 'task-v9-t2i-dedup',
             'capability': 'image',
             'model_id': 'midjourney-v9',
-            'budget_limit': '0.20',
             'payload': {
                 'prompt': 'architectural blueprint of clock tower --thinking',
                 'aspect_ratio': '16:9',
@@ -517,7 +533,6 @@ class APIMartChannelTests(unittest.TestCase):
             'task_id': 'task-v9-edit-reject',
             'capability': 'image',
             'model_id': 'midjourney-v9',
-            'budget_limit': '0.20',
             'payload': {
                 'action': 'edit',
                 'prompt': 'edit jacket color',
@@ -532,7 +547,6 @@ class APIMartChannelTests(unittest.TestCase):
             'task_id': 'task-default-edit-v82',
             'capability': 'image',
             'model_id': '',
-            'budget_limit': '0.20',
             'payload': {
                 'action': 'edit',
                 'prompt': 'change lighting to golden hour',
@@ -549,7 +563,6 @@ class APIMartChannelTests(unittest.TestCase):
             'task_id': 'task-v9-style-raw',
             'capability': 'image',
             'model_id': 'midjourney-v9',
-            'budget_limit': '0.20',
             'payload': {'prompt': 'portrait --style raw'},
         })
         self.assertEqual(bad_v9_style_raw.status_code, 400)
@@ -561,7 +574,6 @@ class APIMartChannelTests(unittest.TestCase):
                 'task_id': f'task-no-think-{idx}',
                 'capability': 'image',
                 'model_id': legacy_model,
-                'budget_limit': '0.20',
                 'payload': {'prompt': 'test scene', 'thinking': True},
             })
             self.assertEqual(bad_think.status_code, 400)
@@ -575,7 +587,6 @@ class APIMartChannelTests(unittest.TestCase):
             'task_id': 'task-meta-1',
             'capability': 'image',
             'model_id': 'midjourney-v8.2',
-            'budget_limit': '0.20',
             'payload': {
                 'action': 'edit',
                 'prompt': 'cinematic rainy alley reflection',
@@ -788,7 +799,6 @@ class APIMartChannelTests(unittest.TestCase):
             'task_id': 'task-clean-ok-1',
             'capability': 'image',
             'model_id': 'midjourney-v8.2',
-            'budget_limit': '0.20',
             'payload': {'prompt': 'emerald forest waterfall', 'aspect_ratio': '16:9', 'speed': 'fast'},
         })
         self.assertEqual(ok_res.status_code, 200, ok_res.text)
@@ -812,7 +822,6 @@ class APIMartChannelTests(unittest.TestCase):
             'task_id': 'task-clean-recover-local',
             'capability': 'image',
             'model_id': 'midjourney-v8.2',
-            'budget_limit': '0.20',
             'payload': {'prompt': 'recoverable local artifact', 'aspect_ratio': '1:1', 'speed': 'fast'},
         })
         self.assertEqual(has_img_res.status_code, 200)
