@@ -157,11 +157,11 @@ class APIMartChannelTests(unittest.TestCase):
         self.assertIsNone(self.last_post_path)
 
     def test_health_and_capabilities(self):
-        self.assertEqual(__version__, '0.1.23')
+        self.assertEqual(__version__, '0.1.24')
         h = self.mgmt.get('/health')
         self.assertEqual(h.status_code, 200)
         self.assertEqual(h.json()['service'], 'apimart-channel')
-        self.assertEqual(h.json()['version'], '0.1.23')
+        self.assertEqual(h.json()['version'], '0.1.24')
 
         caps = self.exec.get('/v1/capabilities', headers={
             'Authorization': f'Bearer {self.exec_token}',
@@ -171,7 +171,7 @@ class APIMartChannelTests(unittest.TestCase):
         body = caps.json()
         self.assertEqual(body['channel_id'], 'apimart')
         self.assertEqual(body['channel_name'], 'APIMart')
-        self.assertEqual(body['version'], '0.1.23')
+        self.assertEqual(body['version'], '0.1.24')
         models = {item['model_id'] for item in body['capabilities']}
         self.assertEqual(models, {'midjourney-v9', 'midjourney-v8.2', 'midjourney-niji-8'})
         v9_caps = [item for item in body['capabilities'] if item['model_id'] == 'midjourney-v9']
@@ -189,6 +189,47 @@ class APIMartChannelTests(unittest.TestCase):
         obs = body['account']['gateway_observation']
         self.assertEqual(obs['remaining'], '50.0')
         self.assertEqual(obs['remain_credits'], '500')
+
+    def test_poll_timeout_preserves_accepted_task_for_recovery(self):
+        from unittest.mock import patch
+        self._create_default_account()
+        request = {
+            'idempotency_key': 'poll-timeout', 'task_id': 'timeout-image',
+            'capability': 'image', 'model_id': 'midjourney-v8.2',
+            'payload': {'prompt': 'bridge', 'speed': 'fast'},
+        }
+        send = self.http.send
+        methods = []
+
+        def interrupt_poll(req, **kwargs):
+            methods.append(req.method)
+            if req.method == 'GET':
+                raise httpx.ReadTimeout('test')
+            response = send(req, **kwargs)
+            response.headers['x-request-id'] = 'req_diagnostic'
+            return response
+
+        with patch.object(self.http, 'send', side_effect=interrupt_poll):
+            response = self.exec.post('/v1/calls', headers=self.exec_headers, json=request)
+            self.assertEqual(response.status_code, 200)
+            call = response.json()
+            self.assertEqual((call['state'], call['accepted']), ('in_progress', True))
+            retry = self.exec.post('/v1/calls', headers=self.exec_headers, json=request)
+            self.assertEqual(retry.json()['call_id'], call['call_id'])
+            self.assertEqual(methods, ['POST', 'GET'])
+        cid = call['call_id']
+        row = self.service.calls.get(self.org, cid)
+        self.assertEqual(row['provider_request_id'], 'task_mj_001')
+        self.assertEqual(row['diagnostic_code'], 'upstream_timeout')
+        with self.service.calls.store.connect() as db:
+            db.execute("UPDATE channel_calls SET created_at='2025-01-01T00:00:00+00:00' WHERE id=?", (cid,))
+        self.poll_count = 1
+        recovered = self.service.execution.cleanup_calls(self.org, [{'kind': 'review', 'call_id': cid}])
+        self.assertEqual(recovered['recovered'], 1)
+        after = self.service.calls.get(self.org, cid)
+        self.assertEqual(after['state'], 'completed')
+        for key in ('account_id', 'digest', 'provider_request_id', 'reservation_amount', 'settlement_amount'):
+            self.assertEqual(row[key], after[key])
 
     def test_midjourney_v8_2_and_niji_8_execution_and_result(self):
         self._create_default_account()
@@ -972,8 +1013,8 @@ class APIMartChannelTests(unittest.TestCase):
         out_dir = Path(self._tmp.name) / 'built-dashboard'
         decl = build_dashboard(source_dir, out_dir, __version__)
         self.assertEqual(decl['appId'], 'apimart')
-        self.assertEqual(decl['appVersion'], '0.1.23')
-        assets = DashboardAssets(out_dir, version='0.1.23')
+        self.assertEqual(decl['appVersion'], '0.1.24')
+        assets = DashboardAssets(out_dir, version='0.1.24')
         self.assertIn('index.html', assets.files)
 
         old_env = os.environ.get('APIMART_DASHBOARD_DIR')
@@ -983,7 +1024,7 @@ class APIMartChannelTests(unittest.TestCase):
             auth_only = {'Authorization': f'Bearer {self.mgmt_token}'}
             d_resp = client.get('/internal/dashboard-declaration', headers=auth_only)
             self.assertEqual(d_resp.status_code, 200, d_resp.text)
-            self.assertEqual(d_resp.json()['appVersion'], '0.1.23')
+            self.assertEqual(d_resp.json()['appVersion'], '0.1.24')
 
             i_resp = client.get('/internal/dashboard-index', headers=auth_only)
             self.assertEqual(i_resp.status_code, 200, i_resp.text)

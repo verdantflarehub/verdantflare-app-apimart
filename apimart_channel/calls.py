@@ -491,7 +491,8 @@ class Calls:
             request_id = None
         with self.store.connect() as db:
             db.execute('UPDATE channel_calls SET diagnostic_code=?,diagnostic_stage=?,upstream_status=?,'
-                       'provider_request_id=COALESCE(?,provider_request_id),updated_at=?,revision=revision+1 '
+                       'provider_request_id=CASE WHEN accepted=1 THEN provider_request_id '
+                       'ELSE COALESCE(?,provider_request_id) END,updated_at=?,revision=revision+1 '
                        "WHERE id=? AND state NOT IN ('completed','failed')",
                        (code, stage, status, request_id, now(), call_id))
 

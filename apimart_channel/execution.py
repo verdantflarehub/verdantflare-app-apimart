@@ -618,9 +618,10 @@ class Execution:
                         if async_mode:
                             self.finish(row['id'], None, reason_code='missing_task_id', error_detail='上游未返回任务号')
                     else:
-                        if async_mode:
-                            self.calls.accepted(row['id'], task_id)
-                            self.calls.observed(row['id'], 'in_progress')
+                        # Persist the supplier receipt before polling, including
+                        # synchronous MCP calls that may time out or restart.
+                        self.calls.accepted(row['id'], task_id)
+                        self.calls.observed(row['id'], 'in_progress')
                         stage = 'poll'
                         output = self._poll_and_fetch(client, base, headers, task_id)
                         final_provider_id = task_id
