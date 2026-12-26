@@ -18,7 +18,7 @@ concurrency:
   cancel-in-progress: false
 env:
   SERVICE: apimart-channel
-  VERSION: 0.1.22
+  VERSION: 0.1.23
 jobs:
   build:
     if: github.ref == 'refs/heads/release' || github.event_name == 'workflow_dispatch'
